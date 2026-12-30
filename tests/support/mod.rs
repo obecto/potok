@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::Stream;
 use futures::future::BoxFuture;
@@ -19,6 +19,7 @@ use potok::Runtime;
 pub struct TestRuntime(Arc<Mutex<State>>);
 
 struct State {
+    start: Instant,
     now: Duration,
     random: u64,
     tasks: Vec<Task>,
@@ -47,6 +48,7 @@ impl ArcWake for Woken {
 impl TestRuntime {
     pub fn new(seed: u64) -> Self {
         let state = State {
+            start: Instant::now(),
             now: Duration::ZERO,
             random: seed,
             tasks: vec![],
@@ -55,7 +57,8 @@ impl TestRuntime {
         Self(Arc::new(Mutex::new(state)))
     }
 
-    pub fn now(&self) -> Duration {
+    /// How far the clock has moved.
+    pub fn elapsed(&self) -> Duration {
         self.0.lock().unwrap().now
     }
 
@@ -165,11 +168,16 @@ impl Runtime for TestRuntime {
     }
 
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
-        let until = self.now() + duration;
+        let until = self.elapsed() + duration;
         Box::pin(Sleep {
             runtime: self.clone(),
             until,
         })
+    }
+
+    fn now(&self) -> Instant {
+        let state = self.0.lock().unwrap();
+        state.start + state.now
     }
 }
 

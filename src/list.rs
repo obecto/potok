@@ -7,9 +7,11 @@ use std::task::{Context, Poll, ready};
 use futures_core::Stream;
 use futures_util::StreamExt;
 
+use crate::error::Step;
 use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::merge::Merge;
 use crate::pipeline::{Fused, Pipeline};
+use crate::watch::{Source, Steps};
 
 /// The records of all inputs in the order of their keys. For equal keys, the input that is listed
 /// first goes first.
@@ -32,11 +34,13 @@ use crate::pipeline::{Fused, Pipeline};
 /// # Ok::<(), potok::Error>(())
 /// # }).unwrap();
 /// ```
+#[track_caller]
 pub fn merge<S, K, T>(inputs: impl IntoIterator<Item = Pipeline<S>>) -> Pipeline<MergeList<S, K, T>>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
+    let step = Step::here("merge");
     let inputs = inputs.into_iter().enumerate();
     let mut nodes: Vec<_> = inputs
         .map(|(index, input)| Node::Input(index, input.into_fused()))
@@ -49,18 +53,24 @@ where
         while let Some(left) = rest.next() {
             nodes.push(match rest.next() {
                 Some(right) => {
-                    let merge = Merge::new(Fused::new(left), Fused::new(right));
+                    let merge = Merge::new(Fused::new(left), Fused::new(right), step);
                     Node::Merge(Box::new(merge))
                 }
                 None => left,
             });
         }
     }
-    Pipeline::new(MergeList(nodes.pop()))
+    Pipeline::new(MergeList {
+        root: nodes.pop(),
+        step,
+    })
 }
 
 /// The stream of [`merge`].
-pub struct MergeList<S, K, T>(Option<Node<S, K, T>>);
+pub struct MergeList<S, K, T> {
+    root: Option<Node<S, K, T>>,
+    step: Step,
+}
 
 enum Node<S, K, T> {
     Input(usize, Fused<S>),
@@ -72,13 +82,13 @@ impl<S, K, T> Unpin for Node<S, K, T> {}
 
 impl<S, K, T> Stream for MergeList<S, K, T>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
     type Item = EventResult<K, T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.0 {
+        match &mut self.root {
             Some(node) => node.poll_next_unpin(cx),
             None => Poll::Ready(None),
         }
@@ -87,7 +97,7 @@ where
 
 impl<S, K, T> Stream for Node<S, K, T>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
     type Item = EventResult<K, T>;
@@ -99,6 +109,39 @@ where
                 Poll::Ready(item.map(|item| item.map_err(|error| error.at_input(*index))))
             }
             Self::Merge(merge) => merge.poll_next_unpin(cx),
+        }
+    }
+}
+
+impl<S, K, T> Source for MergeList<S, K, T>
+where
+    S: Source<Key = K, Record = T>,
+    K: Ord + Key,
+{
+    type Key = K;
+    type Record = T;
+
+    fn list(&self, steps: &mut Steps) {
+        if let Some(node) = &self.root {
+            node.list(steps);
+        }
+        steps.add(self.step);
+    }
+}
+
+impl<S, K, T> Source for Node<S, K, T>
+where
+    S: Source<Key = K, Record = T>,
+    K: Ord + Key,
+{
+    type Key = K;
+    type Record = T;
+
+    /// Without the merges in between, because a list is one step.
+    fn list(&self, steps: &mut Steps) {
+        match self {
+            Self::Input(_, input) => input.list(steps),
+            Self::Merge(merge) => merge.list_inputs(steps),
         }
     }
 }
@@ -130,27 +173,32 @@ where
 /// # Ok::<(), potok::Error>(())
 /// # }).unwrap();
 /// ```
+#[track_caller]
 pub fn union<S, K, T>(inputs: impl IntoIterator<Item = Pipeline<S>>) -> Pipeline<UnionList<S>>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
 {
-    Pipeline::new(UnionList(inputs.into_iter().enumerate().collect()))
+    Pipeline::new(UnionList {
+        inputs: inputs.into_iter().enumerate().collect(),
+        step: Step::here("union"),
+    })
 }
 
 /// The stream of [`union`].
-pub struct UnionList<S>(
+pub struct UnionList<S> {
     /// The inputs that have not ended, with their positions in the list. The front one is next.
-    VecDeque<(usize, Pipeline<S>)>,
-);
+    inputs: VecDeque<(usize, Pipeline<S>)>,
+    step: Step,
+}
 
 impl<S, K, T> Stream for UnionList<S>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
 {
     type Item = EventResult<Unkeyed, T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let inputs = &mut self.0;
+        let inputs = &mut self.inputs;
         // Each input is asked once, so that each one that has nothing ready can wake the reader.
         for _ in 0..inputs.len() {
             let Some((index, input)) = inputs.front_mut() else {
@@ -175,5 +223,19 @@ where
         } else {
             Poll::Pending
         }
+    }
+}
+
+impl<S: Source> Source for UnionList<S> {
+    type Key = Unkeyed;
+    type Record = S::Record;
+
+    fn list(&self, steps: &mut Steps) {
+        let mut inputs: Vec<_> = self.inputs.iter().collect();
+        inputs.sort_by_key(|(index, _)| *index);
+        for (_, input) in inputs {
+            input.list(steps);
+        }
+        steps.add(self.step);
     }
 }

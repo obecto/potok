@@ -97,7 +97,7 @@ fn start(
     runtime: &TestRuntime,
     items: &[Item],
     delays: &[u64],
-) -> Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin + Send> {
+) -> Pipeline<impl potok::Source<Key = u8, Record = Record> + Send> {
     start_with(runtime, items, delays, stream::empty())
 }
 
@@ -107,7 +107,7 @@ fn start_with<'r, R>(
     items: &[Item],
     delays: &[u64],
     rest: R,
-) -> Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin + Send + use<'r, R>>
+) -> Pipeline<impl potok::Source<Key = u8, Record = Record> + Send + use<'r, R>>
 where
     R: futures::Stream<Item = Event<u8, Record>> + Unpin + Send,
 {
@@ -135,7 +135,7 @@ where
 
 fn read(
     runtime: &TestRuntime,
-    pipeline: Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin>,
+    pipeline: Pipeline<impl potok::Source<Key = u8, Record = Record>>,
 ) -> Vec<Item> {
     let item = |event: EventResult<u8, Record>| match event {
         Ok(Event::Record(time, record)) => {
@@ -251,7 +251,7 @@ proptest! {
 
 /// What comes before the merge has had nothing ready ten times in a row, or has ended.
 fn without_waiting<T: std::fmt::Debug>(
-    pipeline: Pipeline<impl futures::Stream<Item = EventResult<u8, T>> + Unpin>,
+    pipeline: Pipeline<impl potok::Source<Key = u8, Record = T>>,
 ) -> Vec<String> {
     let mut events = pipeline.into_events();
     let mut seen = Vec::new();
@@ -290,7 +290,7 @@ fn repeated_signals_do_not_hold_back_an_error() {
 
 /// Reads up to the error. Returns the records and the key of the one that failed.
 fn until_error<T>(
-    pipeline: Pipeline<impl futures::Stream<Item = EventResult<i32, T>> + Unpin>,
+    pipeline: Pipeline<impl potok::Source<Key = i32, Record = T>>,
 ) -> (Vec<T>, Option<String>) {
     let mut results: Vec<_> = TestRuntime::new(0).run(pipeline.collect());
     let error = results.pop().unwrap().err().expect("an error at the end");
@@ -300,7 +300,7 @@ fn until_error<T>(
 
 fn numbers(
     numbers: impl IntoIterator<Item = i32>,
-) -> Pipeline<impl futures::Stream<Item = EventResult<i32, i32>> + Unpin> {
+) -> Pipeline<impl potok::Source<Key = i32, Record = i32>> {
     stream::iter(numbers).keyed(|x| *x)
 }
 
@@ -354,9 +354,7 @@ fn a_new_key_takes_the_old_place_from_an_error() {
     assert_eq!(until_error(merged), (vec![0, 1, 1], Some("90".to_owned())));
 }
 
-fn until_failed(
-    pipeline: Pipeline<impl futures::Stream<Item = EventResult<i32, i32>> + Unpin>,
-) -> Error {
+fn until_failed(pipeline: Pipeline<impl potok::Source<Key = i32, Record = i32>>) -> Error {
     TestRuntime::new(0).run(pipeline.sink(drop)).unwrap_err()
 }
 

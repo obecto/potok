@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use futures::future;
-use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::task::noop_waker_ref;
 use potok::prelude::{Event, IntoPipeline, Pipeline, merge, stream as function, union};
-use potok::{Error, ErrorKind, EventResult};
+use potok::{Error, ErrorKind};
 use proptest::prelude::*;
 use support::{TestRuntime, delayed, within_limit};
 
-type Boxed<K, T> = Pipeline<BoxStream<'static, EventResult<K, T>>>;
+type Boxed<K, T> = Pipeline<potok::Boxed<'static, K, T>>;
 
 fn times(times: &[i32]) -> Boxed<i32, i32> {
     stream::iter(times.to_vec()).keyed(|x| *x).boxed()
@@ -287,7 +287,7 @@ proptest! {
         }).collect();
         let clock = rt.clone();
         let records = union(inputs).map(move |record| {
-            assert_eq!(clock.now().as_millis(), u128::from(record.0), "it did not wait");
+            assert_eq!(clock.elapsed().as_millis(), u128::from(record.0), "it did not wait");
             record
         });
         let mut all: Vec<_> = rt.run(records.try_collect()).unwrap();

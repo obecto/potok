@@ -4,10 +4,11 @@ use std::task::{Context, Poll};
 use futures_core::Stream;
 use futures_util::StreamExt;
 
-use crate::Error;
+use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
 use crate::turn::Turn;
+use crate::watch::{Source, Steps};
 
 /// Merges two ordered inputs by the [`Place`] of their items. An item goes on when nothing with an
 /// earlier place can come from the other input, so the result does not depend on their speed.
@@ -17,6 +18,7 @@ pub(crate) struct Merge<L, R, K, T> {
     /// The last `CompleteTo` that was sent on.
     complete: Option<K>,
     turn: Turn,
+    step: Step,
 }
 
 /// The place of an item in time. A signal comes after the records with the same key.
@@ -41,7 +43,7 @@ struct Side<S, K, T> {
 
 impl<S, K, T> Side<S, K, T>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
     fn new(source: Fused<S>) -> Self {
@@ -108,17 +110,24 @@ where
 
 impl<L, R, K, T> Merge<L, R, K, T>
 where
-    L: Stream<Item = EventResult<K, T>> + Unpin,
-    R: Stream<Item = EventResult<K, T>> + Unpin,
+    L: Source<Key = K, Record = T>,
+    R: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
-    pub(crate) fn new(left: Fused<L>, right: Fused<R>) -> Self {
+    pub(crate) fn new(left: Fused<L>, right: Fused<R>, step: Step) -> Self {
         Self {
             left: Side::new(left),
             right: Side::new(right),
             complete: None,
             turn: Turn::default(),
+            step,
         }
+    }
+
+    /// Without the merge itself, which is only a part of the step in a list.
+    pub(crate) fn list_inputs(&self, steps: &mut Steps) {
+        self.left.source.list(steps);
+        self.right.source.list(steps);
     }
 
     /// Reads the next item of each input that has one, without a signal that was sent already.
@@ -158,8 +167,8 @@ impl<L: Unpin, R: Unpin, K, T> Unpin for Merge<L, R, K, T> {}
 
 impl<L, R, K, T> Stream for Merge<L, R, K, T>
 where
-    L: Stream<Item = EventResult<K, T>> + Unpin,
-    R: Stream<Item = EventResult<K, T>> + Unpin,
+    L: Source<Key = K, Record = T>,
+    R: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
     type Item = EventResult<K, T>;
@@ -180,5 +189,20 @@ where
             this.complete = Some(key.clone());
         }
         Poll::Ready(item)
+    }
+}
+
+impl<L, R, K, T> Source for Merge<L, R, K, T>
+where
+    L: Source<Key = K, Record = T>,
+    R: Source<Key = K, Record = T>,
+    K: Ord + Key,
+{
+    type Key = K;
+    type Record = T;
+
+    fn list(&self, steps: &mut Steps) {
+        self.list_inputs(steps);
+        steps.add(self.step);
     }
 }

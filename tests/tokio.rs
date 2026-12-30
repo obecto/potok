@@ -11,8 +11,6 @@ use potok::prelude::*;
 use potok::{ErrorKind, TokioRuntime};
 use support::within_limit;
 
-type Unkeyed<T> = potok::EventResult<potok::Unkeyed, T>;
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn records_cross_threads_in_order() {
     for capacity in [1, 3, 64] {
@@ -124,10 +122,10 @@ fn a_busy_input_lets_the_other_one_start() {
             runtime.unwrap().block_on(test());
         });
     };
-    fn busy() -> Pipeline<impl futures::Stream<Item = Unkeyed<i32>> + Unpin + Send> {
+    fn busy() -> Pipeline<impl potok::Source<Key = potok::Unkeyed, Record = i32> + Send> {
         stream::repeat(1).pipeline()
     }
-    fn other() -> Pipeline<impl futures::Stream<Item = Unkeyed<i32>> + Unpin + Send> {
+    fn other() -> Pipeline<impl potok::Source<Key = potok::Unkeyed, Record = i32> + Send> {
         stream::iter([2]).pipeline().buffer(1)
     }
     on_one_thread(|| {
@@ -235,4 +233,11 @@ async fn sleep_uses_the_clock_of_tokio() {
     let start = tokio::time::Instant::now();
     TokioRuntime.sleep(Duration::from_secs(3)).await;
     assert_eq!(start.elapsed(), Duration::from_secs(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn now_uses_the_clock_of_tokio() {
+    let start = TokioRuntime.now();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(TokioRuntime.now() - start, Duration::from_secs(3));
 }

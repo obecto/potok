@@ -3,17 +3,17 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
-use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::buffer::Buffer;
-use crate::combine::{CombineLatest, WithLatestFrom};
+use crate::combine::{CombineLatest, Union, WithLatestFrom};
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::graph::{Graph, Handle};
 use crate::merge::Merge;
 use crate::runtime::Runtime;
 use crate::turn::{LIMIT, Turn, give_way};
+use crate::watch::{Source, Steps, Watch};
 
 /// A stream with the operators of potok.
 ///
@@ -49,8 +49,12 @@ pub struct Pipeline<S> {
 /// Turns any [`futures::Stream`](Stream) into the input of a pipeline.
 pub trait IntoPipeline: Stream + Sized {
     /// Starts a pipeline whose records have no time.
+    #[track_caller]
     fn pipeline(self) -> Pipeline<Input<Self>> {
-        Pipeline::new(Input(Box::pin(self)))
+        Pipeline::new(Input {
+            source: Box::pin(self),
+            step: Step::here("pipeline"),
+        })
     }
 
     /// Starts a pipeline and names the time of its records. See [`Pipeline::keyed`].
@@ -58,7 +62,7 @@ pub trait IntoPipeline: Stream + Sized {
     fn keyed<K: Ord + Key>(
         self,
         key: impl FnMut(&Self::Item) -> K,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, Self::Item>> + Unpin> {
+    ) -> Pipeline<impl Source<Key = K, Record = Self::Item>> {
         self.pipeline().keyed(key)
     }
 }
@@ -82,15 +86,13 @@ impl<S: Stream> IntoPipeline for S {}
 /// # }).unwrap();
 /// ```
 #[track_caller]
-pub fn from_events<S, K, T>(
-    events: S,
-) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin + use<S, K, T>>
+pub fn from_events<S, K, T>(events: S) -> Pipeline<impl Source<Key = K, Record = T> + use<S, K, T>>
 where
     S: Stream<Item = Event<K, T>>,
     K: Ord + Key,
 {
     Pipeline::new(InOrder::new(
-        Fused::new(Box::pin(events).map(Ok)),
+        Fused::new(Outside(Box::pin(events).map(Ok))),
         Step::here("from_events"),
     ))
 }
@@ -118,7 +120,7 @@ where
 #[track_caller]
 pub fn try_from_events<S, K, T, E>(
     events: S,
-) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin + use<S, K, T, E>>
+) -> Pipeline<impl Source<Key = K, Record = T> + use<S, K, T, E>>
 where
     S: Stream<Item = Result<Event<K, T>, E>>,
     K: Ord + Key,
@@ -126,7 +128,7 @@ where
 {
     let step = Step::here("try_from_events");
     let events = Box::pin(events).map_err(move |error| Error::step_failed(step, error.into()));
-    Pipeline::new(InOrder::new(Fused::new(events), step))
+    Pipeline::new(InOrder::new(Fused::new(Outside(events)), step))
 }
 
 impl<S> Pipeline<S> {
@@ -144,7 +146,7 @@ impl<S> Pipeline<S> {
 
 impl<S, K, T> Pipeline<S>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Key,
 {
     /// Changes each record.
@@ -160,11 +162,9 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
-    pub fn map<U>(
-        self,
-        mut f: impl FnMut(T) -> U,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, U>> + Unpin> {
-        self.each(move |value| Ok(Some(f(value))))
+    #[track_caller]
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Pipeline<impl Source<Key = K, Record = U>> {
+        self.each(Step::here("map"), move |value| Ok(Some(f(value))))
     }
 
     /// Changes each record with a function that can fail. The first error ends the stream.
@@ -190,12 +190,12 @@ where
     pub fn try_map<U, E>(
         self,
         mut f: impl FnMut(T) -> Result<U, E>,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, U>> + Unpin>
+    ) -> Pipeline<impl Source<Key = K, Record = U>>
     where
         E: Into<BoxError>,
     {
         let step = Step::here("try_map");
-        self.each(move |value| match f(value) {
+        self.each(step, move |value| match f(value) {
             Ok(value) => Ok(Some(value)),
             Err(error) => Err(Error::step_failed(step, error.into())),
         })
@@ -214,11 +214,14 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn filter(
         self,
         mut f: impl FnMut(&T) -> bool,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin> {
-        self.each(move |value| Ok(f(&value).then_some(value)))
+    ) -> Pipeline<impl Source<Key = K, Record = T>> {
+        self.each(Step::here("filter"), move |value| {
+            Ok(f(&value).then_some(value))
+        })
     }
 
     /// Keeps a state, updates it with each record and sends the new value.
@@ -234,12 +237,13 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn accumulate<A: Clone>(
         self,
         mut state: A,
         mut f: impl FnMut(&mut A, T),
-    ) -> Pipeline<impl Stream<Item = EventResult<K, A>> + Unpin> {
-        self.each(move |value| {
+    ) -> Pipeline<impl Source<Key = K, Record = A>> {
+        self.each(Step::here("accumulate"), move |value| {
             f(&mut state, value);
             Ok(Some(state.clone()))
         })
@@ -257,7 +261,8 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
-    pub fn flatten(self) -> Pipeline<impl Stream<Item = EventResult<K, T::Item>> + Unpin>
+    #[track_caller]
+    pub fn flatten(self) -> Pipeline<impl Source<Key = K, Record = T::Item>>
     where
         T: IntoIterator,
     {
@@ -265,6 +270,7 @@ where
             source: self.events,
             items: None,
             turn: Turn::default(),
+            step: Step::here("flatten"),
         })
     }
 
@@ -317,7 +323,7 @@ where
     pub fn graph<U>(
         self,
         build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U>,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, U>> + Unpin>
+    ) -> Pipeline<impl Source<Key = K, Record = U>>
     where
         T: Clone + Send + 'static,
         U: Send + 'static,
@@ -342,16 +348,21 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn combine_latest<R, K2, U>(
         self,
         other: Pipeline<R>,
-    ) -> Pipeline<impl Stream<Item = EventResult<Unkeyed, (T, U)>> + Unpin>
+    ) -> Pipeline<impl Source<Key = Unkeyed, Record = (T, U)>>
     where
-        R: Stream<Item = EventResult<K2, U>> + Unpin,
+        R: Source<Key = K2, Record = U>,
         T: Clone,
         U: Clone,
     {
-        Pipeline::new(CombineLatest::new(self, other))
+        Pipeline::new(CombineLatest::new(
+            self,
+            other,
+            Step::here("combine_latest"),
+        ))
     }
 
     /// Each record of this stream with the latest value of the other one.
@@ -379,15 +390,20 @@ where
     /// Together with [`combine_latest`](Self::combine_latest) it covers every choice of streams
     /// that lead to a result: `a.combine_latest(b).with_latest_from(c)` gives one for each new `a`
     /// or `b`, but not for `c`.
+    #[track_caller]
     pub fn with_latest_from<R, K2, U>(
         self,
         other: Pipeline<R>,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, (T, U)>> + Unpin>
+    ) -> Pipeline<impl Source<Key = K, Record = (T, U)>>
     where
-        R: Stream<Item = EventResult<K2, U>> + Unpin,
+        R: Source<Key = K2, Record = U>,
         U: Clone,
     {
-        Pipeline::new(WithLatestFrom::new(self.events, other))
+        Pipeline::new(WithLatestFrom::new(
+            self.events,
+            other,
+            Step::here("with_latest_from"),
+        ))
     }
 
     /// The records of both streams in the order in which they arrive.
@@ -408,15 +424,15 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn union<R, K2>(
         self,
         other: Pipeline<R>,
-    ) -> Pipeline<impl Stream<Item = EventResult<Unkeyed, T>> + Unpin>
+    ) -> Pipeline<impl Source<Key = Unkeyed, Record = T>>
     where
-        R: Stream<Item = EventResult<K2, T>> + Unpin,
+        R: Source<Key = K2, Record = T>,
     {
-        let records = stream::select(self.records(), other.records());
-        Pipeline::new(records.map_ok(|value| Event::Record(Unkeyed, value)))
+        Pipeline::new(Union::new(self, other, Step::here("union")))
     }
 
     /// Names the time of each record.
@@ -442,13 +458,13 @@ where
     #[track_caller]
     pub fn keyed<K2: Ord + Key>(
         self,
-        mut key: impl FnMut(&T) -> K2,
-    ) -> Pipeline<impl Stream<Item = EventResult<K2, T>> + Unpin> {
-        let records = self
-            .records()
-            .map_ok(move |value| Event::Record(key(&value), value))
-            .map_err(Error::without_place);
-        Pipeline::new(InOrder::new(Fused::new(records), Step::here("keyed")))
+        key: impl FnMut(&T) -> K2,
+    ) -> Pipeline<impl Source<Key = K2, Record = T>> {
+        let records = Records(self);
+        Pipeline::new(InOrder::new(
+            Fused::new(Keyed { records, key }),
+            Step::here("keyed"),
+        ))
     }
 
     /// Gives the stream a name, which appears in the errors that come from it.
@@ -472,19 +488,17 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
-    pub fn named(
-        self,
-        name: impl Into<String>,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin> {
-        let name = name.into();
-        Pipeline::new(self.events.map_err(move |error| error.name_input(&name)))
+    pub fn named(self, name: impl Into<String>) -> Pipeline<impl Source<Key = K, Record = T>> {
+        Pipeline::new(Named {
+            source: self.events,
+            name: name.into(),
+        })
     }
 
     /// Gives pipelines that are built differently one common type, for a list or a field.
     ///
-    /// Each record then costs an indirect call. The type can be written as
-    /// `Pipeline<BoxStream<'static, EventResult<K, T>>>`, with the `BoxStream` of
-    /// `futures::stream`.
+    /// Each record then costs an indirect call. For a pipeline that borrows nothing, the type is
+    /// `Pipeline<Boxed<'static, K, T>>`.
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -498,11 +512,11 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
-    pub fn boxed<'a>(self) -> Pipeline<BoxStream<'a, EventResult<K, T>>>
+    pub fn boxed<'a>(self) -> Pipeline<Boxed<'a, K, T>>
     where
         S: Send + 'a,
     {
-        Pipeline::new(Box::pin(self.events))
+        Pipeline::new(Boxed(Box::new(self.events)))
     }
 
     /// Makes room for `capacity` records between the steps before and after this point.
@@ -511,7 +525,7 @@ where
     /// When the buffer is full they wait. A `CompleteTo` takes the room of one record.
     ///
     /// ```
-    /// use std::time::Duration;
+    /// use std::time::{Duration, Instant};
     ///
     /// use futures::TryStreamExt;
     /// use futures::future::BoxFuture;
@@ -535,6 +549,10 @@ where
     ///             let _ = sleep.await;
     ///         })
     ///     }
+    ///
+    ///     fn now(&self) -> Instant {
+    ///         Instant::now()
+    ///     }
     /// }
     ///
     /// # futures::executor::block_on(async {
@@ -553,7 +571,7 @@ where
         self,
         capacity: usize,
         runtime: impl Runtime,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin>
+    ) -> Pipeline<impl Source<Key = K, Record = T>>
     where
         S: Send + 'static,
         T: Send + 'static,
@@ -587,12 +605,48 @@ where
     /// If the capacity is 0, and when the pipeline is first read outside a Tokio runtime.
     #[cfg(feature = "tokio")]
     #[track_caller]
-    pub fn buffer(self, capacity: usize) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin>
+    pub fn buffer(self, capacity: usize) -> Pipeline<impl Source<Key = K, Record = T>>
     where
         S: Send + 'static,
         T: Send + 'static,
     {
         self.buffer_on(capacity, crate::runtime::TokioRuntime)
+    }
+
+    /// Gives a handle that shows from another task how full the buffers are while the pipeline runs.
+    ///
+    /// It shows the steps up to this one. Ask for it before the first read, because an input that
+    /// has ended is not there any more. What a function in [`stream`](crate::stream()) reads is not
+    /// visible, nor is what comes before [`into_events`](Self::into_events). Watch those pipelines
+    /// separately.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # #[cfg(feature = "tokio")]
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), potok::Error> {
+    /// let mut readings = futures::stream::iter(1..).keyed(|time| *time).buffer(3);
+    /// let watch = readings.watch();
+    ///
+    /// readings.try_next().await?;
+    /// readings.try_next().await?;
+    /// // Another task would do this now and then.
+    /// for step in watch.steps() {
+    ///     if let Some(buffer) = step.buffer {
+    ///         println!("{}: {} of {}", step.step, buffer.filled, buffer.capacity);
+    /// #       assert_eq!(buffer.capacity, 3);
+    /// #       assert_eq!(buffer.last_key.as_deref(), Some("1"));
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "tokio"))]
+    /// # fn main() {}
+    /// ```
+    pub fn watch(&self) -> Watch {
+        Watch::new(&self.events)
     }
 
     /// Runs the pipeline and gives each result to a function.
@@ -651,19 +705,21 @@ where
     /// The common form of all steps that turn a record into at most one other.
     fn each<U>(
         self,
+        step: Step,
         f: impl FnMut(T) -> Result<Option<U>, Error>,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, U>> + Unpin> {
+    ) -> Pipeline<impl Source<Key = K, Record = U>> {
         Pipeline::new(Each {
             source: self.events,
             f,
             turn: Turn::default(),
+            step,
         })
     }
 }
 
 impl<S, K, T> Pipeline<S>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
     /// The records of both streams in the order of their keys. For equal keys, those of `self` go
@@ -692,20 +748,18 @@ where
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
-    pub fn merge<R>(
-        self,
-        other: Pipeline<R>,
-    ) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin>
+    #[track_caller]
+    pub fn merge<R>(self, other: Pipeline<R>) -> Pipeline<impl Source<Key = K, Record = T>>
     where
-        R: Stream<Item = EventResult<K, T>> + Unpin,
+        R: Source<Key = K, Record = T>,
     {
-        Pipeline::new(Merge::new(self.events, other.events))
+        Pipeline::new(Merge::new(self.events, other.events, Step::here("merge")))
     }
 }
 
 impl<S, K, T> Pipeline<S>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
 {
     /// The next record, for an operator that reads this pipeline as its input.
     ///
@@ -725,9 +779,8 @@ where
         }
     }
 
-    /// [`poll_record`](Self::poll_record) as a stream.
-    fn records(mut self) -> impl Stream<Item = Result<T, Error>> + Unpin {
-        stream::poll_fn(move |cx| self.poll_record(cx))
+    pub(crate) fn list(&self, steps: &mut Steps) {
+        self.events.list(steps);
     }
 }
 
@@ -735,7 +788,7 @@ where
 /// always ready gives way too.
 impl<S, K, T> Stream for Pipeline<S>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
 {
     type Item = Result<T, Error>;
 
@@ -746,12 +799,23 @@ where
     }
 }
 
+/// [`Pipeline::poll_record`] as a stream, for an operator that needs one.
+pub(crate) struct Records<S>(pub(crate) Pipeline<S>);
+
+impl<S: Source> Stream for Records<S> {
+    type Item = Result<S::Record, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_record(cx)
+    }
+}
+
 /// The records and signals of a pipeline. Every read counts here too.
 struct Events<S>(Pipeline<S>);
 
 impl<S, K, T> Stream for Events<S>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
 {
     type Item = EventResult<K, T>;
 
@@ -762,14 +826,71 @@ where
 }
 
 /// The input of a pipeline: a stream whose items have no key yet.
-pub struct Input<S>(Pin<Box<S>>);
+pub struct Input<S> {
+    source: Pin<Box<S>>,
+    step: Step,
+}
 
 impl<S: Stream> Stream for Input<S> {
     type Item = EventResult<Unkeyed, S::Item>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let value = ready!(self.0.as_mut().poll_next(cx));
+        let value = ready!(self.source.as_mut().poll_next(cx));
         Poll::Ready(value.map(|value| Ok(Event::Record(Unkeyed, value))))
+    }
+}
+
+impl<S: Stream> Source for Input<S> {
+    type Key = Unkeyed;
+    type Record = S::Item;
+
+    fn list(&self, steps: &mut Steps) {
+        steps.add(self.step);
+    }
+}
+
+/// The events of a stream that does not come from potok. The step that checks their order stands for
+/// both in a list of the steps.
+struct Outside<S>(S);
+
+impl<S: Stream + Unpin> Stream for Outside<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_next_unpin(cx)
+    }
+}
+
+impl<S, K, T> Source for Outside<S>
+where
+    S: Stream<Item = EventResult<K, T>> + Unpin,
+    K: Key,
+{
+    type Key = K;
+    type Record = T;
+
+    fn list(&self, _: &mut Steps) {}
+}
+
+/// The stream of [`Pipeline::boxed`].
+pub struct Boxed<'a, K, T>(Box<Hidden<'a, K, T>>);
+
+type Hidden<'a, K, T> = dyn Source<Key = K, Record = T, Item = EventResult<K, T>> + Send + 'a;
+
+impl<K: Key, T> Stream for Boxed<'_, K, T> {
+    type Item = EventResult<K, T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_next_unpin(cx)
+    }
+}
+
+impl<K: Key, T> Source for Boxed<'_, K, T> {
+    type Key = K;
+    type Record = T;
+
+    fn list(&self, steps: &mut Steps) {
+        self.0.list(steps);
     }
 }
 
@@ -803,17 +924,53 @@ where
     }
 }
 
+impl<S: Source> Source for Fused<S> {
+    type Key = S::Key;
+    type Record = S::Record;
+
+    fn list(&self, steps: &mut Steps) {
+        if let Some(source) = &self.0 {
+            source.list(steps);
+        }
+    }
+}
+
+/// Puts a name on the errors that have none.
+struct Named<S> {
+    source: Fused<S>,
+    name: String,
+}
+
+impl<S: Source> Stream for Named<S> {
+    type Item = EventResult<S::Key, S::Record>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = ready!(self.source.poll_next_unpin(cx));
+        Poll::Ready(item.map(|item| item.map_err(|error| error.name_input(&self.name))))
+    }
+}
+
+impl<S: Source> Source for Named<S> {
+    type Key = S::Key;
+    type Record = S::Record;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+    }
+}
+
 struct Each<S, F> {
     source: Fused<S>,
     f: F,
     turn: Turn,
+    step: Step,
 }
 
 impl<S: Unpin, F> Unpin for Each<S, F> {}
 
 impl<S, F, K, T, U> Stream for Each<S, F>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     F: FnMut(T) -> Result<Option<U>, Error>,
     K: Key,
 {
@@ -838,17 +995,33 @@ where
     }
 }
 
+impl<S, F, K, T, U> Source for Each<S, F>
+where
+    S: Source<Key = K, Record = T>,
+    F: FnMut(T) -> Result<Option<U>, Error>,
+    K: Key,
+{
+    type Key = K;
+    type Record = U;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+        steps.add(self.step);
+    }
+}
+
 struct Flatten<S, K, T: IntoIterator> {
     source: Fused<S>,
     items: Option<(K, T::IntoIter)>,
     turn: Turn,
+    step: Step,
 }
 
 impl<S: Unpin, K, T: IntoIterator> Unpin for Flatten<S, K, T> {}
 
 impl<S, K, T> Stream for Flatten<S, K, T>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Key,
     T: IntoIterator,
 {
@@ -875,6 +1048,61 @@ where
     }
 }
 
+impl<S, K, T> Source for Flatten<S, K, T>
+where
+    S: Source<Key = K, Record = T>,
+    K: Key,
+    T: IntoIterator,
+{
+    type Key = K;
+    type Record = T::Item;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+        steps.add(self.step);
+    }
+}
+
+/// Gives the records of a pipeline a key.
+struct Keyed<S, F> {
+    records: Records<S>,
+    key: F,
+}
+
+impl<S: Unpin, F> Unpin for Keyed<S, F> {}
+
+impl<S, F, K> Stream for Keyed<S, F>
+where
+    S: Source,
+    F: FnMut(&S::Record) -> K,
+{
+    type Item = EventResult<K, S::Record>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = ready!(self.records.poll_next_unpin(cx));
+        Poll::Ready(item.map(|item| match item {
+            Ok(value) => Ok(Event::Record((self.key)(&value), value)),
+            // The key of the error is not one of this stream.
+            Err(error) => Err(error.without_place()),
+        }))
+    }
+}
+
+impl<S, F, K> Source for Keyed<S, F>
+where
+    S: Source,
+    F: FnMut(&S::Record) -> K,
+    K: Key,
+{
+    type Key = K;
+    type Record = S::Record;
+
+    /// The step that checks the order is the one that is called `keyed`.
+    fn list(&self, steps: &mut Steps) {
+        self.records.0.list(steps);
+    }
+}
+
 /// Checks that the keys of an input never go back.
 struct InOrder<S, K> {
     source: Fused<S>,
@@ -898,7 +1126,7 @@ impl<S: Unpin, K> Unpin for InOrder<S, K> {}
 
 impl<S, K, T> Stream for InOrder<S, K>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Ord + Key,
 {
     type Item = EventResult<K, T>;
@@ -930,5 +1158,19 @@ where
         let limit = limit.as_ref().and_then(Key::describe);
         let error = Error::out_of_order(kind, this.step, limit).at_key(key);
         Poll::Ready(Some(Err(error)))
+    }
+}
+
+impl<S, K, T> Source for InOrder<S, K>
+where
+    S: Source<Key = K, Record = T>,
+    K: Ord + Key,
+{
+    type Key = K;
+    type Record = T;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+        steps.add(self.step);
     }
 }

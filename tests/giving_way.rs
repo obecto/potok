@@ -17,8 +17,6 @@ use futures::task::{ArcWake, noop_waker_ref, waker};
 use potok::prelude::*;
 use support::{TestRuntime, within_limit};
 
-type Unkeyed<T> = potok::EventResult<potok::Unkeyed, T>;
-
 /// More than this without giving way is too much. Every test uses operators that stop far earlier.
 const TOO_MANY: usize = 1000;
 
@@ -109,7 +107,7 @@ fn many_steps_that_leave_out_some_records() {
 #[test]
 fn a_source_that_sends_only_signals() {
     fn signals() -> (
-        Pipeline<impl Stream<Item = potok::EventResult<usize, usize>> + Unpin>,
+        Pipeline<impl potok::Source<Key = usize, Record = usize>>,
         Arc<AtomicUsize>,
     ) {
         let (source, taken) = endless(|_| Event::CompleteTo(7));
@@ -195,16 +193,16 @@ fn a_dropped_buffer_stops_a_busy_task() {
 /// and `flatten` do: those steps pause on their own.
 #[test]
 fn an_input_with_a_record_ready_never_looks_empty() {
-    fn numbers() -> Pipeline<impl Stream<Item = Unkeyed<usize>> + Unpin> {
+    fn numbers() -> Pipeline<impl potok::Source<Key = potok::Unkeyed, Record = usize>> {
         stream::iter(0..2000).pipeline()
     }
-    fn none() -> Pipeline<impl Stream<Item = Unkeyed<usize>> + Unpin> {
+    fn none() -> Pipeline<impl potok::Source<Key = potok::Unkeyed, Record = usize>> {
         stream::empty().pipeline()
     }
     /// Each main record meets the value that the other input has for it, read in both ways.
     fn check<S, K>(name: &str, other: impl Fn() -> Pipeline<S>)
     where
-        S: Stream<Item = potok::EventResult<K, usize>> + Unpin,
+        S: potok::Source<Key = K, Record = usize>,
     {
         let expected: Vec<_> = (0..2000).map(|x| (x, x)).collect();
         let pairs = numbers().with_latest_from(other());

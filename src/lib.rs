@@ -44,16 +44,18 @@ mod merge;
 mod pipeline;
 mod runtime;
 mod turn;
+mod watch;
 
 pub use error::{BoxError, Error, ErrorKind, Step};
 pub use event::{Event, EventResult, Key, Unkeyed};
 pub use function::{Out, stream};
 pub use graph::Handle;
 pub use list::{MergeList, UnionList, merge, union};
-pub use pipeline::{Input, IntoPipeline, Pipeline, from_events, try_from_events};
+pub use pipeline::{Boxed, Input, IntoPipeline, Pipeline, from_events, try_from_events};
 pub use runtime::Runtime;
 #[cfg(feature = "tokio")]
 pub use runtime::TokioRuntime;
+pub use watch::{BufferState, Source, Watch, WatchedStep};
 
 /// The names that most programs need.
 pub mod prelude {

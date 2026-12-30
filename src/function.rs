@@ -10,6 +10,7 @@ use futures_core::Stream;
 use crate::error::{BoxError, Error, Step};
 use crate::event::{Event, EventResult, Unkeyed};
 use crate::pipeline::Pipeline;
+use crate::watch::{Source, Steps};
 
 /// Starts a pipeline from an async function that sends its records.
 ///
@@ -84,9 +85,7 @@ use crate::pipeline::Pipeline;
 /// });
 /// ```
 #[track_caller]
-pub fn stream<T, F>(
-    function: F,
-) -> Pipeline<impl Stream<Item = EventResult<Unkeyed, T>> + Unpin + use<T, F>>
+pub fn stream<T, F>(function: F) -> Pipeline<impl Source<Key = Unkeyed, Record = T> + use<T, F>>
 where
     F: for<'a> AsyncFnOnce(&mut Out<'a, T>) -> Result<(), BoxError>,
 {
@@ -195,5 +194,17 @@ where
             .take()
             .map(|error| Error::step_failed(this.step, error));
         Poll::Ready(error.map(|error| Err(error.without_place())))
+    }
+}
+
+impl<T, B> Source for Function<T, B>
+where
+    B: Future<Output = Result<(), BoxError>>,
+{
+    type Key = Unkeyed;
+    type Record = T;
+
+    fn list(&self, steps: &mut Steps) {
+        steps.add(self.step);
     }
 }

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 
@@ -6,7 +6,10 @@ use futures_util::future::BoxFuture;
 ///
 /// Implement it for the runtime of the program and pass it to the operators that start tasks. The
 /// `tokio` feature has an implementation for Tokio.
-pub trait Runtime {
+///
+/// The tasks and every [`Watch`](crate::Watch) of the pipeline keep the value, so it should be a
+/// handle to the runtime and not the runtime itself.
+pub trait Runtime: Send + Sync + 'static {
     /// Starts a task that runs on its own until it completes.
     ///
     /// potok ends its tasks itself, so there is nothing to return. A runtime may drop a task that
@@ -16,6 +19,11 @@ pub trait Runtime {
 
     /// Completes after the given time.
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
+
+    /// The current time, which never goes back.
+    ///
+    /// potok only measures with it how long something waits. It has no influence on the records.
+    fn now(&self) -> Instant;
 }
 
 /// Runs the tasks of potok on the Tokio runtime from which the pipeline is read.
@@ -33,5 +41,9 @@ impl Runtime for TokioRuntime {
 
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(duration))
+    }
+
+    fn now(&self) -> Instant {
+        tokio::time::Instant::now().into_std()
     }
 }

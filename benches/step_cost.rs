@@ -111,9 +111,7 @@ fn step<const W: usize>(mut record: Record<W>) -> Record<W> {
 }
 
 async fn total<const W: usize>(
-    records: Pipeline<
-        impl futures::Stream<Item = potok::EventResult<potok::Unkeyed, Record<W>>> + Unpin,
-    >,
+    records: Pipeline<impl potok::Source<Key = potok::Unkeyed, Record = Record<W>>>,
 ) -> u64 {
     let mut total = 0_u64;
     records
@@ -241,14 +239,14 @@ fn input(
     count: u64,
     start: u64,
     distance: u64,
-) -> Pipeline<impl futures::Stream<Item = potok::EventResult<u64, u64>> + Unpin + Send> {
+) -> Pipeline<impl potok::Source<Key = u64, Record = u64> + Send> {
     let records = (0..count / distance).map(move |x| black_box(x * distance + start));
     stream::iter(records).keyed(|x| *x)
 }
 
 fn inputs<const N: usize>(
     count: u64,
-) -> [Pipeline<impl futures::Stream<Item = potok::EventResult<u64, u64>> + Unpin + Send>; N] {
+) -> [Pipeline<impl potok::Source<Key = u64, Record = u64> + Send>; N] {
     std::array::from_fn(|start| input(count, start as u64, N as u64))
 }
 
@@ -325,9 +323,7 @@ fn two_steps(step: impl Fn(u64) -> u64 + Clone + Send + 'static) -> Vec<Variant>
     variants
 }
 
-async fn sum<K: potok::Key>(
-    records: Pipeline<impl futures::Stream<Item = potok::EventResult<K, u64>> + Unpin>,
-) -> u64 {
+async fn sum<K: potok::Key>(records: Pipeline<impl potok::Source<Key = K, Record = u64>>) -> u64 {
     let mut sum = 0_u64;
     records.sink(|x| sum = sum.wrapping_add(x)).await.unwrap();
     sum

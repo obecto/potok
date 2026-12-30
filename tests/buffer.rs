@@ -171,7 +171,7 @@ fn the_steps_before_a_buffer_go_on_while_the_reader_is_busy() {
             rt.sleep(Duration::from_secs(1)).await;
         }
     });
-    assert_eq!(rt.now(), Duration::from_secs(4));
+    assert_eq!(rt.elapsed(), Duration::from_secs(4));
 }
 
 proptest! {

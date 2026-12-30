@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
+use potok::Error;
 use potok::prelude::*;
-use potok::{Error, EventResult};
 use proptest::prelude::*;
 use support::{TestRuntime, delayed, within_limit};
 
@@ -107,7 +107,7 @@ impl Clone for Counted {
 }
 
 /// Reads a pipeline and returns how many copies it made of the records of this source.
-fn copies<S: futures::Stream<Item = EventResult<potok::Unkeyed, T>> + Unpin, T>(
+fn copies<S: potok::Source<Key = potok::Unkeyed, Record = T>, T>(
     build: impl FnOnce(futures::stream::BoxStream<'static, Counted>) -> Pipeline<S>,
 ) -> usize {
     let copies = Arc::new(AtomicUsize::new(0));

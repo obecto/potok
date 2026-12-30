@@ -3,11 +3,13 @@ use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
+use futures_util::stream::{Select, select};
 
-use crate::Error;
+use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
-use crate::pipeline::{Fused, Pipeline};
+use crate::pipeline::{Fused, Pipeline, Records};
 use crate::turn::Turn;
+use crate::watch::{Source, Steps};
 
 /// The latest value of two inputs. Both forms of `combine_latest` use it.
 pub(crate) struct Latest<A, B> {
@@ -58,10 +60,11 @@ pub(crate) struct CombineLatest<L, R, A, B> {
     /// Which input is asked first. It changes every time, so a busy input cannot block the other.
     right_first: bool,
     turn: Turn,
+    step: Step,
 }
 
 impl<L, R, A: Clone, B: Clone> CombineLatest<L, R, A, B> {
-    pub(crate) fn new(left: Pipeline<L>, right: Pipeline<R>) -> Self {
+    pub(crate) fn new(left: Pipeline<L>, right: Pipeline<R>, step: Step) -> Self {
         Self {
             left,
             right,
@@ -70,6 +73,7 @@ impl<L, R, A: Clone, B: Clone> CombineLatest<L, R, A, B> {
             right_open: true,
             right_first: false,
             turn: Turn::default(),
+            step,
         }
     }
 }
@@ -78,8 +82,8 @@ impl<L: Unpin, R: Unpin, A, B> Unpin for CombineLatest<L, R, A, B> {}
 
 impl<L, R, K1, K2, A, B> Stream for CombineLatest<L, R, A, B>
 where
-    L: Stream<Item = EventResult<K1, A>> + Unpin,
-    R: Stream<Item = EventResult<K2, B>> + Unpin,
+    L: Source<Key = K1, Record = A>,
+    R: Source<Key = K2, Record = B>,
     A: Clone,
     B: Clone,
 {
@@ -138,22 +142,41 @@ where
     }
 }
 
+impl<L, R, K1, K2, A, B> Source for CombineLatest<L, R, A, B>
+where
+    L: Source<Key = K1, Record = A>,
+    R: Source<Key = K2, Record = B>,
+    A: Clone,
+    B: Clone,
+{
+    type Key = Unkeyed;
+    type Record = (A, B);
+
+    fn list(&self, steps: &mut Steps) {
+        self.left.list(steps);
+        self.right.list(steps);
+        steps.add(self.step);
+    }
+}
+
 pub(crate) struct WithLatestFrom<S, R, B> {
     main: Fused<S>,
     other: Pipeline<R>,
     latest: Option<B>,
     other_open: bool,
     turn: Turn,
+    step: Step,
 }
 
 impl<S, R, B> WithLatestFrom<S, R, B> {
-    pub(crate) fn new(main: Fused<S>, other: Pipeline<R>) -> Self {
+    pub(crate) fn new(main: Fused<S>, other: Pipeline<R>, step: Step) -> Self {
         Self {
             main,
             other,
             latest: None,
             other_open: true,
             turn: Turn::default(),
+            step,
         }
     }
 }
@@ -162,8 +185,8 @@ impl<S: Unpin, R: Unpin, B> Unpin for WithLatestFrom<S, R, B> {}
 
 impl<S, R, K, K2, A, B> Stream for WithLatestFrom<S, R, B>
 where
-    S: Stream<Item = EventResult<K, A>> + Unpin,
-    R: Stream<Item = EventResult<K2, B>> + Unpin,
+    S: Source<Key = K, Record = A>,
+    R: Source<Key = K2, Record = B>,
     K: Key,
     B: Clone,
 {
@@ -208,5 +231,68 @@ where
             }
             ready!(this.turn.poll_go_on(cx));
         }
+    }
+}
+
+impl<S, R, K, K2, A, B> Source for WithLatestFrom<S, R, B>
+where
+    S: Source<Key = K, Record = A>,
+    R: Source<Key = K2, Record = B>,
+    K: Key,
+    B: Clone,
+{
+    type Key = K;
+    type Record = (A, B);
+
+    fn list(&self, steps: &mut Steps) {
+        self.main.list(steps);
+        self.other.list(steps);
+        steps.add(self.step);
+    }
+}
+
+/// The records of two inputs by arrival.
+pub(crate) struct Union<L, R> {
+    records: Select<Records<L>, Records<R>>,
+    step: Step,
+}
+
+impl<L, R> Union<L, R>
+where
+    L: Source,
+    R: Source<Record = L::Record>,
+{
+    pub(crate) fn new(left: Pipeline<L>, right: Pipeline<R>, step: Step) -> Self {
+        let records = select(Records(left), Records(right));
+        Self { records, step }
+    }
+}
+
+impl<L, R> Stream for Union<L, R>
+where
+    L: Source,
+    R: Source<Record = L::Record>,
+{
+    type Item = EventResult<Unkeyed, L::Record>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = ready!(self.records.poll_next_unpin(cx));
+        Poll::Ready(item.map(|item| item.map(|value| Event::Record(Unkeyed, value))))
+    }
+}
+
+impl<L, R> Source for Union<L, R>
+where
+    L: Source,
+    R: Source<Record = L::Record>,
+{
+    type Key = Unkeyed;
+    type Record = L::Record;
+
+    fn list(&self, steps: &mut Steps) {
+        let (left, right) = self.records.get_ref();
+        left.0.list(steps);
+        right.0.list(steps);
+        steps.add(self.step);
     }
 }

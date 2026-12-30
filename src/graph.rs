@@ -11,6 +11,7 @@ use crate::error::{BoxError, Error, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
 use crate::turn::Turn;
+use crate::watch::{Source, Steps};
 
 /// One point in a [`graph`](crate::Pipeline::graph): the input, or the result of a step.
 ///
@@ -67,11 +68,12 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn map<U>(self, mut f: impl FnMut(T) -> U + Send + 'static) -> Handle<'g, U>
     where
         U: Send + 'static,
     {
-        self.step(move |value| Ok(value.map(&mut f)))
+        self.step(Step::here("map"), move |value| Ok(value.map(&mut f)))
     }
 
     /// Changes each record with a function that can fail. The first error ends the stream.
@@ -99,7 +101,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         E: Into<BoxError>,
     {
         let step = Step::here("try_map");
-        self.step(move |value| {
+        self.step(step, move |value| {
             let result = value.map(&mut f).transpose();
             result.map_err(|error| Error::step_failed(step, error.into()))
         })
@@ -118,8 +120,9 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn filter(self, mut f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, T> {
-        self.step(move |value| Ok(value.filter(&mut f)))
+        self.step(Step::here("filter"), move |value| Ok(value.filter(&mut f)))
     }
 
     /// Keeps a state, updates it with each record and sends the new value.
@@ -138,6 +141,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn accumulate<A>(
         self,
         mut state: A,
@@ -146,7 +150,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     where
         A: Clone + Send + 'static,
     {
-        self.step(move |value| {
+        self.step(Step::here("accumulate"), move |value| {
             Ok(value.map(|value| {
                 f(&mut state, value);
                 state.clone()
@@ -169,6 +173,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
+    #[track_caller]
     pub fn flatten(self) -> Handle<'g, T::Item>
     where
         T: IntoIterator<Item: Send + 'static, IntoIter: Send + 'static>,
@@ -176,6 +181,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         let input = self.slot;
         let mut program = self.graph.0.borrow_mut();
         let node = program.nodes.len();
+        program.steps.push(Step::here("flatten"));
         let output = program.connect::<T, T::Item>(input);
         let mut items: Option<T::IntoIter> = None;
         program.nodes.push(Box::new(move |slots| {
@@ -287,7 +293,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     #[track_caller]
     fn join<U, V>(
         self,
-        operator: &str,
+        operator: &'static str,
         other: Handle<'g, U>,
         mut f: impl FnMut(Option<T>, Option<U>) -> Option<V> + Send + 'static,
     ) -> Handle<'g, V>
@@ -302,6 +308,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         );
         let (left, right) = (self.slot, other.slot);
         let mut program = self.graph.0.borrow_mut();
+        program.steps.push(Step::here(operator));
         program.slots.add_use::<U>(right);
         let output = program.connect::<T, V>(left);
         program.nodes.push(Box::new(move |slots| {
@@ -314,10 +321,12 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
 
     fn step<U: Send + 'static>(
         self,
+        step: Step,
         mut f: impl FnMut(Option<T>) -> Result<Option<U>, Error> + Send + 'static,
     ) -> Handle<'g, U> {
         let input = self.slot;
         let mut program = self.graph.0.borrow_mut();
+        program.steps.push(step);
         let output = program.connect::<T, U>(input);
         program.nodes.push(Box::new(move |slots| {
             let value = f(slots.take::<T>(input))?;
@@ -348,6 +357,8 @@ type Node = Box<dyn FnMut(&mut Slots) -> Result<(), Error> + Send>;
 /// everything it depends on.
 struct Program {
     nodes: Vec<Node>,
+    /// The same steps for a watcher.
+    steps: Vec<Step>,
     slots: Slots,
 }
 
@@ -457,6 +468,7 @@ where
         let input = slots.add::<T>();
         let builder = Builder(RefCell::new(Program {
             nodes: Vec::new(),
+            steps: Vec::new(),
             slots,
         }));
         let input = Handle {
@@ -484,7 +496,7 @@ impl<S: Unpin, K, T, U> Unpin for Graph<S, K, T, U> {}
 
 impl<S, K, T, U> Stream for Graph<S, K, T, U>
 where
-    S: Stream<Item = EventResult<K, T>> + Unpin,
+    S: Source<Key = K, Record = T>,
     K: Key,
     T: Clone + Send + 'static,
     U: Send + 'static,
@@ -519,5 +531,21 @@ where
                 Err(error) => return Poll::Ready(Some(Err(error.at_key(key)))),
             }
         }
+    }
+}
+
+impl<S, K, T, U> Source for Graph<S, K, T, U>
+where
+    S: Source<Key = K, Record = T>,
+    K: Key,
+    T: Clone + Send + 'static,
+    U: Send + 'static,
+{
+    type Key = K;
+    type Record = U;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+        self.program.steps.iter().for_each(|step| steps.add(*step));
     }
 }

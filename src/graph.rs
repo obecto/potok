@@ -6,6 +6,7 @@ use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
 
+use crate::chunks::{keep_later, last_records};
 use crate::combine::Latest;
 use crate::error::{BoxError, Error, Step};
 use crate::event::{Event, EventResult, Key};
@@ -167,6 +168,88 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         })
     }
 
+    /// Puts every `size` records into a list. The last one can be shorter.
+    ///
+    /// For the other branches the records that only fill a chunk are left out, as with
+    /// [`filter`](Self::filter). When the input ends, the unfinished chunks of all branches go
+    /// through the graph together. Their results have the key of the last record that the graph
+    /// received.
+    ///
+    /// A [`CompleteTo`](crate::Event::CompleteTo) that comes while any chunk is filling waits for the
+    /// next record that the graph receives or for the end of the input.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = futures::stream::iter([20, 24, 22, 25, 21]).pipeline();
+    /// let summary = readings.graph(|r| {
+    ///     let average = r.chunks(2).map(|c| c.iter().sum::<i32>() / c.len() as i32);
+    ///     let count = r.accumulate(0, |count, _| *count += 1);
+    ///     average.with_latest_from(count)
+    /// });
+    /// assert_eq!(summary.try_collect::<Vec<_>>().await?, [(22, 2), (23, 4), (21, 5)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the size is 0.
+    #[track_caller]
+    pub fn chunks(self, size: usize) -> Handle<'g, Vec<T>> {
+        assert!(size > 0, "a chunk needs room for at least one record");
+        let (input, items_of) = (self.slot, self.items_of);
+        let mut program = self.graph.0.borrow_mut();
+        let output = program.connect::<T, Vec<T>>(input);
+        let mut chunk = Vec::new();
+        program.add(Step::here("chunks"), move |slots| {
+            if let Some(value) = slots.take::<T>(input) {
+                slots.filling += usize::from(chunk.is_empty());
+                chunk.push(value);
+            }
+            let last = slots.finish == Some(items_of) && !chunk.is_empty();
+            let value = (last || chunk.len() == size).then(|| std::mem::take(&mut chunk));
+            slots.filling -= usize::from(value.is_some());
+            slots.put(output, value);
+            Ok(())
+        });
+        self.at(output, items_of)
+    }
+
+    /// The last `size` records, each time a new one comes. The first result comes when there are so
+    /// many.
+    ///
+    /// The step remembers the records and makes a copy of them for each result.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = futures::stream::iter([20, 23, 29, 20]).pipeline();
+    /// let above_average = readings.graph(|r| {
+    ///     let average = r.sliding(2).map(|last| last.iter().sum::<i32>() / 2);
+    ///     r.combine_latest(average).map(|(now, average)| now - average)
+    /// });
+    /// assert_eq!(above_average.try_collect::<Vec<_>>().await?, [2, 3, -4]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the size is 0.
+    #[track_caller]
+    pub fn sliding(self, size: usize) -> Handle<'g, Vec<T>> {
+        assert!(size > 0, "`sliding` needs at least one record");
+        let mut last = last_records(size);
+        self.step(Step::here("sliding"), move |value| {
+            Ok(value.and_then(&mut last))
+        })
+    }
+
     /// Turns records that hold several items into separate records.
     ///
     /// Each item goes through all the following steps before the next one starts.
@@ -209,6 +292,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
             slots.put(output, item);
             Ok(())
         });
+        program.flattens.push(node);
         self.at(output, Some(node))
     }
 
@@ -443,6 +527,10 @@ type OnError = Box<dyn FnMut(Error, &mut Slots) -> Result<(), Error> + Send>;
 struct Program {
     nodes: Vec<Node>,
     slots: Slots,
+    /// The `flatten` steps.
+    flattens: Vec<usize>,
+    /// How many passes there were after the end of the input.
+    finished: usize,
 }
 
 impl Program {
@@ -469,19 +557,13 @@ impl Program {
         &mut self.nodes[slot - 1]
     }
 
-    /// Runs every step once, for a record or for the next item of an unfinished `flatten`. `key` is
-    /// the one of the record, for an error.
-    fn run<T, U>(
+    /// Runs every step once, for the record in the first slot or, without one, for the next item of an
+    /// unfinished `flatten`. `key` is the one of the record, for an error.
+    fn run<U: Send + 'static>(
         &mut self,
-        record: Option<T>,
         key: &impl Key,
         output: usize,
-    ) -> Result<Option<U>, Error>
-    where
-        T: Send + 'static,
-        U: Send + 'static,
-    {
-        self.slots.put(0, record);
+    ) -> Result<Option<U>, Error> {
         for node in &mut self.nodes {
             if let Err(cause) = (node.run)(&mut self.slots) {
                 match &mut node.on_error {
@@ -499,6 +581,21 @@ impl Program {
         Ok(self.slots.slot::<U>(output).value.take())
     }
 
+    /// After the end of the input: prepares the next pass in which unfinished chunks go on. Returns
+    /// whether there is one.
+    ///
+    /// The first pass is for the chunks of records, and each one after it for the chunks of the items
+    /// of one `flatten`. By then the chunks before that step have gone through it.
+    fn finish(&mut self) -> bool {
+        if self.slots.filling == 0 {
+            return false;
+        }
+        let mut passes = std::iter::once(None).chain(self.flattens.iter().copied().map(Some));
+        self.slots.finish = passes.nth(self.finished);
+        self.finished += 1;
+        self.slots.finish.is_some()
+    }
+
     /// Continues the innermost `flatten` that still has items. Returns whether there is one.
     fn resume(&mut self) -> bool {
         self.slots.resume = self.slots.unfinished.pop();
@@ -514,6 +611,11 @@ struct Slots {
     resume: Option<usize>,
     /// The `flatten` steps that may still have items, the innermost last.
     unfinished: Vec<usize>,
+    /// How many `chunks` steps have an unfinished chunk.
+    filling: usize,
+    /// Set after the end of the input: the unfinished chunks go on whose records are the items of this
+    /// `flatten`, or `Some(None)` for those that are not after one. They get no more records then.
+    finish: Option<Option<usize>>,
 }
 
 struct Slot<T> {
@@ -567,6 +669,13 @@ pub(crate) struct Graph<S, K, T, U> {
     output: usize,
     /// The key of the record that is going through the graph.
     key: Option<K>,
+    /// The latest signal that came while a chunk was filling. It goes on before the next record,
+    /// which is later, so its results are later too. At the end of the input it goes on last, and
+    /// after an error not at all.
+    signal: Option<K>,
+    /// Whether the next record is in the first slot already, because a signal went on before it.
+    has_record: bool,
+    ended: bool,
     turn: Turn,
     _marker: PhantomData<fn(T) -> U>,
 }
@@ -585,6 +694,8 @@ where
         let builder = Builder(RefCell::new(Program {
             nodes: Vec::new(),
             slots,
+            flattens: Vec::new(),
+            finished: 0,
         }));
         let input = Handle {
             graph: &builder,
@@ -601,6 +712,9 @@ where
             program,
             output,
             key: None,
+            signal: None,
+            has_record: false,
+            ended: false,
             turn: Turn::default(),
             _marker: PhantomData,
         }
@@ -621,23 +735,43 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
-            let record = if this.program.resume() {
-                None
+            if std::mem::take(&mut this.has_record) {
+                // It only had to wait for the signal.
+            } else if this.program.resume() {
+                this.program.slots.put::<T>(0, None);
+            } else if this.ended {
+                if !this.program.finish() {
+                    let signal = this.signal.take().map(Event::CompleteTo);
+                    return Poll::Ready(signal.map(Ok));
+                }
+                this.program.slots.put::<T>(0, None);
             } else {
                 match ready!(Pin::new(&mut this.source).poll_next(cx)) {
                     Some(Ok(Event::Record(key, value))) => {
+                        this.program.slots.put(0, Some(value));
                         this.key = Some(key);
-                        Some(value)
+                        if let Some(signal) = this.signal.take() {
+                            this.has_record = true;
+                            return Poll::Ready(Some(Ok(Event::CompleteTo(signal))));
+                        }
                     }
                     Some(Ok(Event::CompleteTo(key))) => {
-                        return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
+                        if this.program.slots.filling == 0 {
+                            return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
+                        }
+                        keep_later(&mut this.signal, key);
+                        ready!(this.turn.poll_go_on(cx));
+                        continue;
                     }
                     Some(Err(error)) => return Poll::Ready(Some(Err(error))),
-                    None => return Poll::Ready(None),
+                    None => {
+                        this.ended = true;
+                        continue;
+                    }
                 }
-            };
+            }
             let key = this.key.as_ref().expect("a record set the key");
-            match this.program.run::<T, U>(record, key, this.output) {
+            match this.program.run::<U>(key, this.output) {
                 Ok(Some(value)) => {
                     return Poll::Ready(Some(Ok(Event::Record(key.clone(), value))));
                 }

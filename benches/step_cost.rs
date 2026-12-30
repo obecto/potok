@@ -250,6 +250,11 @@ fn inputs<const N: usize>(
     std::array::from_fn(|start| input(count, start as u64, N as u64))
 }
 
+/// Reads a list of records once.
+fn xor(records: Vec<u64>) -> u64 {
+    records.into_iter().fold(0, |all, x| all ^ x)
+}
+
 /// The function against a source that is a stream already, and lists against methods.
 fn functions_and_lists() -> Vec<Variant> {
     let source = |count| stream::iter((0..count).map(black_box)).pipeline();
@@ -307,6 +312,22 @@ fn functions_and_lists() -> Vec<Variant> {
             let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
             let windows = records.window(16).every(4);
             sum(windows.accumulate(0, |sum, x| *sum ^= x).map(|w| w.value))
+        }),
+        variant("`chunks` of 16 records", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            sum(records.chunks(16).map(xor))
+        }),
+        variant("`chunks` of 16 records, in a `graph`", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            sum(records.graph(|r| r.chunks(16).map(xor)))
+        }),
+        variant("`sliding` over 16 records", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            sum(records.sliding(16).map(xor))
+        }),
+        variant("`sliding` over 16 records, in a `graph`", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            sum(records.graph(|r| r.sliding(16).map(xor)))
         }),
         // Half of the records come from each input, so there is one result for two records.
         variant("`a.join_as_of(b)`", |count| {

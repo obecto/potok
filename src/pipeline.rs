@@ -6,6 +6,7 @@ use futures_core::Stream;
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::buffer::Buffer;
+use crate::chunks::{Chunks, last_records};
 use crate::combine::{CombineLatest, Union, WithLatestFrom};
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
@@ -258,6 +259,66 @@ where
             f(&mut state, value);
             Ok(Some(state.clone()))
         })
+    }
+
+    /// Puts every `size` records into a list. The last one can be shorter.
+    ///
+    /// A chunk has the key of its last record. If the input fails, the unfinished chunk does not come
+    /// out.
+    ///
+    /// A [`CompleteTo`](Event::CompleteTo) that comes while a chunk is filling waits for the next
+    /// record or the end of the input, because the chunk may not come after its time was declared
+    /// complete. If the input fails first, the signal does not come out either.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = futures::stream::iter([20, 22, 21, 25, 24]).pipeline();
+    /// let pairs = readings.chunks(2);
+    /// assert_eq!(pairs.try_collect::<Vec<_>>().await?, [vec![20, 22], vec![21, 25], vec![24]]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the size is 0.
+    #[track_caller]
+    pub fn chunks(self, size: usize) -> Pipeline<impl Source<Key = K, Record = Vec<T>>> {
+        assert!(size > 0, "a chunk needs room for at least one record");
+        Pipeline::new(Chunks::new(self.events, size, Step::here("chunks")))
+    }
+
+    /// The last `size` records, each time a new one comes.
+    ///
+    /// The first result comes when there are so many. The step remembers the records and makes a copy
+    /// of them for each result.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = futures::stream::iter([20, 23, 26, 20]).pipeline();
+    /// let smooth = readings.sliding(3).map(|last| last.iter().sum::<i32>() / 3);
+    /// assert_eq!(smooth.try_collect::<Vec<_>>().await?, [23, 23]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the size is 0.
+    #[track_caller]
+    pub fn sliding(self, size: usize) -> Pipeline<impl Source<Key = K, Record = Vec<T>>>
+    where
+        T: Clone,
+    {
+        assert!(size > 0, "`sliding` needs at least one record");
+        let mut last = last_records(size);
+        self.each(Step::here("sliding"), move |_, value| Ok(last(value)))
     }
 
     /// Turns records that hold several items into separate records with the same key.

@@ -258,6 +258,8 @@ enum Node {
     Add(usize, i64),
     Keep(usize, i64),
     Sum(usize),
+    Chunk(usize, usize),
+    Last(usize, usize),
     Join(usize, usize),
     Follow(usize, usize),
 }
@@ -267,6 +269,8 @@ fn node() -> impl Strategy<Value = Node> {
         (any::<usize>(), -9_i64..9).prop_map(|(at, by)| Node::Add(at, by)),
         (any::<usize>(), 1_i64..4).prop_map(|(at, by)| Node::Keep(at, by)),
         any::<usize>().prop_map(Node::Sum),
+        (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Chunk(at, size)),
+        (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Last(at, size)),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Join(a, b)),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Follow(a, b)),
     ]
@@ -274,6 +278,12 @@ fn node() -> impl Strategy<Value = Node> {
 
 /// Each value carries the position of the newest record it depends on.
 type Value = (i64, usize);
+
+/// Depends on the order and the number of the values.
+fn mix(values: &[Value]) -> Value {
+    let mixed = values.iter().fold(1, |all, (x, _)| (all * 7 + x) % 1000);
+    (mixed, values[values.len() - 1].1)
+}
 
 fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
     let mut handles = vec![input];
@@ -291,6 +301,8 @@ fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
             Node::Sum(from) => at(from).accumulate((0_i64, 0), |sum, (x, record)| {
                 *sum = (sum.0.wrapping_add(x) % 1000, record);
             }),
+            Node::Chunk(from, size) => at(from).chunks(*size).map(|chunk| mix(&chunk)),
+            Node::Last(from, size) => at(from).sliding(*size).map(|last| mix(&last)),
             Node::Join(a, b) => at(a)
                 .combine_latest(at(b))
                 .map(|((a, i), (b, j))| ((a * 7 + b) % 1000, i.max(j))),
@@ -303,14 +315,16 @@ fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
     handles[handles.len() - 1]
 }
 
-/// The same graph written as a plain loop over full tables of "new" and "latest" values.
+/// The same graph written as a plain loop over full tables of "new" and "latest" values. After the
+/// last record it goes round once more, for the unfinished chunks.
 fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
     let mut latest: Vec<Option<Value>> = vec![None; nodes.len() + 1];
     let mut sums = vec![0_i64; nodes.len() + 1];
+    let mut lists: Vec<Vec<Value>> = vec![vec![]; nodes.len() + 1];
     let mut out = Vec::new();
-    for (record, x) in input.iter().enumerate() {
-        let mut new: Vec<Option<Value>> = vec![Some((*x, record))];
-        latest[0] = new[0];
+    for record in 0..=input.len() {
+        let mut new: Vec<Option<Value>> = vec![input.get(record).map(|x| (*x, record))];
+        latest[0] = new[0].or(latest[0]);
         for (index, node) in nodes.iter().enumerate() {
             let count = index + 1;
             let value = match node {
@@ -319,6 +333,18 @@ fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
                 Node::Sum(from) => new[from % count].map(|(x, r)| {
                     sums[count] = sums[count].wrapping_add(x) % 1000;
                     (sums[count], r)
+                }),
+                Node::Chunk(from, size) => {
+                    let list = &mut lists[count];
+                    list.extend(new[from % count]);
+                    let due = list.len() == *size || record == input.len();
+                    let chunk = if due { std::mem::take(list) } else { vec![] };
+                    (!chunk.is_empty()).then(|| mix(&chunk))
+                }
+                Node::Last(from, size) => new[from % count].and_then(|value| {
+                    lists[count].push(value);
+                    let first = lists[count].len().checked_sub(*size)?;
+                    Some(mix(&lists[count][first..]))
                 }),
                 Node::Join(a, b) | Node::Follow(a, b) => {
                     let (a, b) = (a % count, b % count);

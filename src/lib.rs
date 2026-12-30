@@ -34,6 +34,7 @@
 //!   feature potok does not depend on any runtime.
 
 mod buffer;
+mod chunks;
 mod combine;
 mod error;
 mod event;

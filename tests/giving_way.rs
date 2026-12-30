@@ -183,6 +183,30 @@ fn a_window_that_does_not_end() {
     });
 }
 
+#[test]
+fn a_chunk_that_does_not_fill() {
+    within_limit(|| {
+        let (source, taken) = endless(|x| x);
+        gives_way("chunks", source.pipeline().chunks(usize::MAX), &taken);
+
+        let (source, taken) = endless(|x| x);
+        let chunks = source.pipeline().graph(|x| x.chunks(usize::MAX));
+        gives_way("chunks in a graph", chunks, &taken);
+
+        let signals = |x| match x {
+            0 => Event::Record(0, 0),
+            _ => Event::CompleteTo(7),
+        };
+        let (source, taken) = endless(signals);
+        let chunks = potok::from_events(source).chunks(2);
+        gives_way("chunks, signals", chunks, &taken);
+
+        let (source, taken) = endless(signals);
+        let chunks = potok::from_events(source).graph(|x| x.chunks(2));
+        gives_way("chunks in a graph, signals", chunks, &taken);
+    });
+}
+
 /// With results as well, because the task that fills the quiet input may need the thread.
 #[test]
 fn a_busy_input_beside_a_quiet_one() {

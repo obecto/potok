@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 16 · 30 December 2026**
+**Draft 17 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -200,8 +200,10 @@ let totals = payments
   it. With `group_by`, each group gets its own, until it ends. To repeat the last known value instead, keep it in
   an `accumulate` after the window.
 - **A session ends `gap` after its last record.** A record that comes exactly then starts a new one.
-- **A chunk has the key of its last record.** A `CompleteTo` that comes while a chunk is filling waits for it,
-  because the chunk may not come after its time was declared complete.
+- **A chunk has the key of its last record.** A `CompleteTo` that comes while a chunk is filling waits for the
+  next record, because the chunk may not come after its time was declared complete. Once a later record is in the
+  chunk, the signal goes on. If the input ends first, the chunk comes out before the signal. If an error comes
+  first, the signal is not sent, because the records of the unfinished chunk are missing.
 
 `group_by` works with `accumulate`, `changes`, `chunks`, `sliding`, `window` and `session`. The result is the
 group together with the value, and the grouping ends after that one step. More than `n` active groups are an
@@ -213,7 +215,8 @@ What a group still holds must not go back in time compared with the other groups
 
 - **A chunk of a group that ends by `idle`** has the time of that end as its key, which is `d` after the last
   record of the group.
-- **Chunks that are still filling when the input ends** have the key of the last record of all groups.
+- **Chunks that are still filling when the input ends** have the key of the last record of all groups. A
+  `CompleteTo` waits for the next record of any group.
 - **A window or a session always comes at its own end.** A group that is idle ends after its last one. Without
   `with_empty`, it does so even if the program sets no `idle`.
 
@@ -326,8 +329,8 @@ and neither is `group_by` with `idle` or `chunks`. A window comes before the gra
 finished window. Windows of different lengths are made from a `share` and joined with `join_as_of`.
 
 `chunks` is available. When the input ends, the unfinished chunks of all branches go through the rest of the
-graph together. The results have the key of the last record that the graph received. A `CompleteTo` waits
-while any chunk in the graph is filling.
+graph together. The results have the key of the last record that the graph received. A `CompleteTo` that comes
+while any chunk in the graph is filling waits for the next record that the graph receives.
 
 ## 5. Time
 
@@ -348,7 +351,11 @@ Operators that calculate with time, such as `window` and `delay`, also need a ke
 be moved by a distance in both directions and knows where a period starts. potok implements it for integers, with
 integer distances, and for `SystemTime`, with `Duration`. A program can implement it for its own types. A time
 that does not fit in the type is an error and never wraps around. If potok only needs it for a comparison, it is
-later than every other time instead. `sort_by_time` then holds the record until the end.
+later than every other time instead. `sort_by_time` then holds the record until the end. A distance can also be
+finer than the type can hold, for example one nanosecond where the clock counts in steps of 100. Where a new time
+is calculated from it, such as the end of a window, that is an error. `sort_by_time`, `sort_events` and
+`join_within` only compare existing times, so they may cut such a distance. The order, the late records and the
+pairs stay the same. A sorted record can only come out a little earlier.
 
 Any type can be a key if it can be ordered, cloned and printed, and is `Send`, `Sync` and `'static`. An error
 carries the key of the record that failed, and errors must be able to move between threads and be shared.

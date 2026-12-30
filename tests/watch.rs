@@ -51,6 +51,10 @@ fn every_operator_is_listed_after_its_inputs() {
         .accumulate(0, |sum, x| *sum += x)
         .map(|x| [x])
         .flatten()
+        .chunks(2)
+        .flatten()
+        .sliding(2)
+        .map(|last| last[0])
         .buffer_on(1, rt.clone())
         .keyed(|x| *x)
         .named("numbers")
@@ -65,6 +69,10 @@ fn every_operator_is_listed_after_its_inputs() {
             "accumulate",
             "map",
             "flatten",
+            "chunks",
+            "flatten",
+            "sliding",
+            "map",
             "buffer",
             "keyed"
         ]
@@ -145,7 +153,8 @@ fn the_steps_of_a_graph_are_listed() {
         let list = n.map(|n| [n]).try_map(Ok::<_, potok::Error>).flatten();
         let sum = list.accumulate(0, |sum, n| *sum += n);
         let pairs = list.filter(|_| true).combine_latest(sum);
-        pairs.with_latest_from(list)
+        let pairs = pairs.with_latest_from(list);
+        pairs.chunks(2).sliding(2)
     });
     assert_eq!(
         operators(&numbers),
@@ -157,7 +166,9 @@ fn the_steps_of_a_graph_are_listed() {
             "accumulate",
             "filter",
             "combine_latest",
-            "with_latest_from"
+            "with_latest_from",
+            "chunks",
+            "sliding"
         ]
     );
 }

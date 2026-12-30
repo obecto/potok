@@ -191,7 +191,8 @@ fn a_dropped_buffer_stops_a_busy_task() {
 }
 
 /// All inputs are always ready here, so they take turns, one record each. An input that looked empty
-/// for a moment would break the pattern.
+/// once would break the pattern. No step here leaves out many records or uses up lists, as `filter`
+/// and `flatten` do: those steps pause on their own.
 #[test]
 fn an_input_with_a_record_ready_never_looks_empty() {
     fn numbers() -> Pipeline<impl Stream<Item = Unkeyed<usize>> + Unpin> {

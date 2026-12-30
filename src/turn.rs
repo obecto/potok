@@ -16,12 +16,13 @@ pub(crate) fn give_way<T>(cx: &mut Context<'_>) -> Poll<T> {
 
 /// Counts records, so a source that always has one ready cannot keep the thread for itself.
 ///
-/// An operator counts only what it does without giving a result. Whoever reads the results, at the
-/// end of the pipeline or in the task of a buffer, counts each of them. An operator that counted
-/// its results as well would look empty to the next one although it has a record ready.
+/// An operator counts the rounds of its loop that give no result: `filter` a record that it leaves
+/// out, `flatten` a list that it has used up, also if the list gave results. Whoever reads the
+/// results, at the end of the pipeline or in the task of a buffer, counts each of them. An operator
+/// does not, because every pause makes it look empty to the next one.
 ///
-/// The count goes on from one poll to the next. Several operators in a row that all leave out
-/// records therefore give way as often as a single one.
+/// The count goes on from one poll to the next, also when there are results in between. Several
+/// operators in a row that all leave out records therefore give way as often as a single one.
 #[derive(Default)]
 pub(crate) struct Turn(u32);
 

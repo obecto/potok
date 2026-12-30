@@ -561,8 +561,8 @@ where
 {
     /// The next record, for an operator that reads this pipeline as its input.
     ///
-    /// It counts only the signals that it skips. An input with a record ready must not look empty,
-    /// because the operator would then go on with the other one.
+    /// It counts only the signals that it skips. A count of the records would add pauses, and at
+    /// each of them the operator would go on with its other input.
     pub(crate) fn poll_record(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<T, Error>>> {
         loop {
             return Poll::Ready(match ready!(self.events.poll_next_unpin(cx)) {

@@ -2,11 +2,12 @@
 
 mod support;
 
+use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
 use potok::{Error, ErrorKind, EventResult};
 use proptest::prelude::*;
-use support::{TestRuntime, delayed};
+use support::{TestRuntime, delayed, within_limit};
 
 type Record = (u8, char, usize);
 
@@ -97,6 +98,19 @@ fn start(
     items: &[Item],
     delays: &[u64],
 ) -> Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin + Send> {
+    start_with(runtime, items, delays, stream::empty())
+}
+
+/// The same with `rest` after the last item.
+fn start_with<'r, R>(
+    runtime: &'r TestRuntime,
+    items: &[Item],
+    delays: &[u64],
+    rest: R,
+) -> Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin + Send + use<'r, R>>
+where
+    R: futures::Stream<Item = Event<u8, Record>> + Unpin + Send,
+{
     const FAILS: usize = usize::MAX;
     let name = items.iter().find_map(|item| match item {
         Item::Record((_, name, _)) | Item::Failed(name, _) => Some(*name),
@@ -110,7 +124,8 @@ fn start(
         Item::Failed(_, None) => Err("connection lost"),
     });
     let events: Vec<_> = delays.iter().copied().cycle().zip(events).collect();
-    potok::try_from_events(delayed(runtime, events))
+    let events = delayed(runtime, events).chain(rest.map(Ok));
+    potok::try_from_events(events)
         .try_map(|record| match record.2 {
             FAILS => Err("broken record"),
             _ => Ok(record),
@@ -180,6 +195,66 @@ proptest! {
         let merged = merged.merge(start(&rt, &c, &z));
         prop_assert_eq!(read(&rt, merged), expected(&two, &c));
     }
+
+    /// An input that repeats old signals for ever says as little as one that is quiet.
+    #[test]
+    fn repeated_signals_hold_nothing_back((left, right) in (input('l'), input('r'))) {
+        let rt = TestRuntime::new(0);
+        let quiet = |items: &[Item]| start_with(&rt, items, &[0], stream::pending());
+        let busy = |items: &[Item]| {
+            let signal = items.iter().rev().find_map(|item| match item {
+                Item::Complete(time) => Some(*time),
+                _ => None,
+            });
+            // After a record, also a signal from before the first one says nothing new.
+            let signal = signal.or((!items.is_empty()).then_some(0));
+            let rest = stream::iter(signal).flat_map(|time| stream::repeat(Event::CompleteTo(time)));
+            start_with(&rt, items, &[0], rest.chain(stream::pending()))
+        };
+        let result = without_waiting(quiet(&left).merge(quiet(&right)));
+        prop_assert_eq!(&without_waiting(busy(&left).merge(quiet(&right))), &result);
+        prop_assert_eq!(&without_waiting(quiet(&left).merge(busy(&right))), &result);
+        prop_assert_eq!(&without_waiting(busy(&left).merge(busy(&right))), &result);
+    }
+}
+
+/// What comes before the merge has had nothing ready ten times in a row, or has ended.
+fn without_waiting<T: std::fmt::Debug>(
+    pipeline: Pipeline<impl futures::Stream<Item = EventResult<u8, T>> + Unpin>,
+) -> Vec<String> {
+    let mut events = pipeline.into_events();
+    let mut seen = Vec::new();
+    let mut quiet = 0;
+    while quiet < 10 {
+        match events.next().now_or_never() {
+            Some(Some(event)) => {
+                seen.push(format!("{event:?}"));
+                quiet = 0;
+            }
+            Some(None) => break,
+            None => quiet += 1,
+        }
+    }
+    seen
+}
+
+#[test]
+fn repeated_signals_do_not_hold_back_an_error() {
+    use Event::{CompleteTo, Record};
+    within_limit(|| {
+        let busy = || potok::from_events(stream::repeat(CompleteTo(5)));
+
+        let late = potok::from_events(stream::iter([CompleteTo(5), Record(5, 1)]));
+        let seen = without_waiting(late.merge(busy()));
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].contains("AlreadyComplete"), "{seen:?}");
+
+        let failed = [Ok(CompleteTo::<u8, i32>(5)), Err("offline")];
+        let failed = potok::try_from_events(stream::iter(failed));
+        let seen = without_waiting(failed.merge(busy()));
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].contains("offline"), "{seen:?}");
+    });
 }
 
 /// Reads up to the error. Returns the records and the key of the one that failed.

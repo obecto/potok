@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::{StreamExt, TryStreamExt, stream};
 
 use crate::buffer::Buffer;
 use crate::combine::{CombineLatest, WithLatestFrom};
@@ -22,7 +22,8 @@ use crate::turn::{LIMIT, Turn, give_way};
 /// To read the results, use it as a [`futures::Stream`](Stream) or call [`sink`](Self::sink). Each
 /// item is a `Result`: the first error ends the stream, after all the results before it.
 ///
-/// A pipeline does nothing until it is read, and stops when it is dropped.
+/// A pipeline does nothing until it is read, and stops when it is dropped. It lets other tasks run
+/// now and then, also when its source always has a record ready.
 ///
 /// ```
 /// use futures::TryStreamExt;
@@ -356,14 +357,8 @@ where
     where
         R: Stream<Item = EventResult<K2, T>> + Unpin,
     {
-        let mut records =
-            futures_util::stream::select(self, other).map_ok(|value| Event::Record(Unkeyed, value));
-        let mut turn = Turn::default();
-        Pipeline::new(futures_util::stream::poll_fn(move |cx| {
-            // The task that fills the quiet input may need this thread.
-            ready!(turn.poll_go_on(cx));
-            records.poll_next_unpin(cx)
-        }))
+        let records = stream::select(self.records(), other.records());
+        Pipeline::new(records.map_ok(|value| Event::Record(Unkeyed, value)))
     }
 
     /// Names the time of each record.
@@ -379,6 +374,7 @@ where
         mut key: impl FnMut(&T) -> K2,
     ) -> Pipeline<impl Stream<Item = EventResult<K2, T>> + Unpin> {
         let records = self
+            .records()
             .map_ok(move |value| Event::Record(key(&value), value))
             .map_err(Error::without_place);
         Pipeline::new(InOrder::new(Fused::new(records), Step::here("keyed")))
@@ -488,7 +484,7 @@ where
         poll_fn(|cx| {
             // A `Turn` would do the same, but this loop is measurably faster.
             for _ in 0..LIMIT {
-                match ready!(self.poll_next_unpin(cx)) {
+                match ready!(self.poll_record(cx)) {
                     Some(Ok(value)) => f(value),
                     Some(Err(error)) => return Poll::Ready(Err(error)),
                     None => return Poll::Ready(Ok(())),
@@ -503,7 +499,14 @@ where
     ///
     /// [`try_from_events`] is the way back into a pipeline.
     pub fn into_events(self) -> impl Stream<Item = EventResult<K, T>> + Unpin {
-        self.events
+        let Self {
+            mut events,
+            mut turn,
+        } = self;
+        stream::poll_fn(move |cx| {
+            ready!(turn.poll_go_on(cx));
+            events.poll_next_unpin(cx)
+        })
     }
 
     /// The common form of all steps that turn a record into at most one other.
@@ -559,13 +562,15 @@ where
     }
 }
 
-impl<S, K, T> Stream for Pipeline<S>
+impl<S, K, T> Pipeline<S>
 where
     S: Stream<Item = EventResult<K, T>> + Unpin,
 {
-    type Item = Result<T, Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    /// The next record, for an operator that reads this pipeline as its input.
+    ///
+    /// It counts only the signals that it skips. An input with a record ready must not look empty,
+    /// because the operator would then go on with the other one.
+    pub(crate) fn poll_record(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<T, Error>>> {
         loop {
             return Poll::Ready(match ready!(self.events.poll_next_unpin(cx)) {
                 Some(Ok(Event::Record(_, value))) => Some(Ok(value)),
@@ -577,6 +582,26 @@ where
                 None => None,
             });
         }
+    }
+
+    /// [`poll_record`](Self::poll_record) as a stream.
+    fn records(mut self) -> impl Stream<Item = Result<T, Error>> + Unpin {
+        stream::poll_fn(move |cx| self.poll_record(cx))
+    }
+}
+
+/// This is how a program reads the results. Every read counts, so a loop around a source that is
+/// always ready gives way too.
+impl<S, K, T> Stream for Pipeline<S>
+where
+    S: Stream<Item = EventResult<K, T>> + Unpin,
+{
+    type Item = Result<T, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Before the record is taken, or it would be lost.
+        ready!(self.turn.poll_go_on(cx));
+        self.poll_record(cx)
     }
 }
 

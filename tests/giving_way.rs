@@ -17,6 +17,8 @@ use futures::task::{ArcWake, noop_waker_ref, waker};
 use potok::prelude::*;
 use support::{TestRuntime, within_limit};
 
+type Unkeyed<T> = potok::EventResult<potok::Unkeyed, T>;
+
 /// More than this without giving way is too much. Every test uses operators that stop far earlier.
 const TOO_MANY: usize = 1000;
 
@@ -72,6 +74,20 @@ fn a_step_that_leaves_out_every_record() {
         let (source, taken) = endless(|_| [0; 0]);
         let graph = source.pipeline().graph(|x| x.flatten());
         gives_way("flatten in a graph", graph, &taken);
+    });
+}
+
+/// Nothing is left out here. The one who reads has to give way, whatever they do with the records.
+#[test]
+fn a_step_that_keeps_every_record() {
+    within_limit(|| {
+        let (source, taken) = endless(|x| x);
+        let steps = source.pipeline().map(|x| x + 1).map(|x| x * 2);
+        gives_way("a loop", steps, &taken);
+
+        let (source, taken) = endless(|x| x);
+        let steps = source.pipeline().map(|x| x + 1).map(|x| x * 2);
+        gives_way("a loop over events", steps.into_events(), &taken);
     });
 }
 
@@ -174,6 +190,58 @@ fn a_dropped_buffer_stops_a_busy_task() {
     });
 }
 
+/// All inputs are always ready here, so they take turns, one record each. An input that looked empty
+/// for a moment would break the pattern.
+#[test]
+fn an_input_with_a_record_ready_never_looks_empty() {
+    fn numbers() -> Pipeline<impl Stream<Item = Unkeyed<usize>> + Unpin> {
+        stream::iter(0..2000).pipeline()
+    }
+    fn none() -> Pipeline<impl Stream<Item = Unkeyed<usize>> + Unpin> {
+        stream::empty().pipeline()
+    }
+    /// Each main record meets the value that the other input has for it, read in both ways.
+    fn check<S, K>(name: &str, other: impl Fn() -> Pipeline<S>)
+    where
+        S: Stream<Item = potok::EventResult<K, usize>> + Unpin,
+    {
+        let expected: Vec<_> = (0..2000).map(|x| (x, x)).collect();
+        let pairs = numbers().with_latest_from(other());
+        let pairs: Vec<_> = block_on(pairs.try_collect()).unwrap();
+        assert!(pairs == expected, "{name}, in a loop");
+        let mut pairs = Vec::new();
+        let sink = numbers().with_latest_from(other()).sink(|x| pairs.push(x));
+        block_on(sink).unwrap();
+        assert!(pairs == expected, "{name}, in a sink");
+    }
+    within_limit(|| {
+        check("a source", numbers);
+        check("map", || numbers().map(|x| x));
+        check("keyed", || numbers().keyed(|x| *x));
+        check("graph", || numbers().graph(|x| x.map(|x| x)));
+        check("union", || numbers().union(none()));
+        check("with_latest_from", || {
+            let one = stream::iter([0]).pipeline();
+            numbers().with_latest_from(one).map(|(x, _)| x)
+        });
+        check("combine_latest", || {
+            let one = stream::iter([0]).pipeline();
+            // The first record waits for the second input and is not a result of its own.
+            one.combine_latest(numbers()).map(|(_, x)| x)
+        });
+
+        let even = numbers().map(|x| 2 * x);
+        let odd = numbers().map(|x| 2 * x + 1);
+        let both: Vec<_> = block_on(even.union(odd).try_collect()).unwrap();
+        assert!(both.into_iter().eq(0..4000));
+
+        // The left and the right value grow by one in turn.
+        let pairs = numbers().combine_latest(numbers());
+        let sums: Vec<_> = block_on(pairs.map(|(a, b)| a + b).try_collect()).unwrap();
+        assert!(sums.into_iter().eq(0..3999));
+    });
+}
+
 #[test]
 fn giving_way_loses_nothing() {
     within_limit(|| {
@@ -187,6 +255,13 @@ fn giving_way_loses_nothing() {
         assert_eq!(block_on(flat.try_collect::<Vec<_>>()).unwrap(), expected);
         let graph = numbers().graph(move |x| x.map(some).flatten());
         assert_eq!(block_on(graph.try_collect::<Vec<_>>()).unwrap(), expected);
+
+        let steps = numbers().map(|x| x + 1).map(|x| x - 1);
+        let all = block_on(steps.try_collect::<Vec<_>>()).unwrap();
+        assert!(all.into_iter().eq(0..20_000));
+        let events = stream::iter(0..20_000).keyed(|x| *x).into_events();
+        let all = block_on(events.try_collect::<Vec<_>>()).unwrap();
+        assert!(all.into_iter().eq((0..20_000).map(|x| Event::Record(x, x))));
 
         let empty = stream::empty().pipeline();
         let union = numbers().union(empty);

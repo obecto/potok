@@ -2,7 +2,7 @@
 
 use std::task::{Context, Poll};
 
-/// How many records an operator may handle before it gives way.
+/// How many records may be handled before giving way.
 pub(crate) const LIMIT: u32 = 128;
 
 /// Returns to the runtime and asks it to continue this task when the others have had their turn.
@@ -11,8 +11,11 @@ pub(crate) fn give_way<T>(cx: &mut Context<'_>) -> Poll<T> {
     Poll::Pending
 }
 
-/// Counts what an operator does without giving a result, so a source that always has a record ready
-/// cannot keep the thread for itself.
+/// Counts records, so a source that always has one ready cannot keep the thread for itself.
+///
+/// An operator counts only what it does without giving a result. Whoever reads the results, at the
+/// end of the pipeline or in the task of a buffer, counts each of them. An operator that counted
+/// its results as well would look empty to the next one although it has a record ready.
 ///
 /// The count goes on from one poll to the next. Several operators in a row that all leave out
 /// records therefore give way as often as a single one.
@@ -20,8 +23,8 @@ pub(crate) fn give_way<T>(cx: &mut Context<'_>) -> Poll<T> {
 pub(crate) struct Turn(u32);
 
 impl Turn {
-    /// Asked before the next record. `Pending` means that the turn is over: the operator keeps what
-    /// it has, returns, and is polled again later.
+    /// Asked before the next record is taken. `Pending` means that the turn is over: the caller
+    /// keeps what it has, returns, and is polled again later.
     pub(crate) fn poll_go_on(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if self.0 < LIMIT {
             self.0 += 1;

@@ -93,12 +93,10 @@ where
             if !this.latest.can_emit(this.left_open, this.right_open) {
                 return Poll::Ready(None);
             }
-            // Results count too: the task that fills the other input may need this thread.
-            ready!(this.turn.poll_go_on(cx));
             let right = this.right_first;
             this.right_first = !right;
             let pair = if right {
-                match this.right.poll_next_unpin(cx) {
+                match this.right.poll_record(cx) {
                     Poll::Ready(Some(Ok(value))) => this.latest.update(None, Some(value)),
                     Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
                     Poll::Ready(None) => {
@@ -112,7 +110,7 @@ where
                     }
                 }
             } else {
-                match this.left.poll_next_unpin(cx) {
+                match this.left.poll_record(cx) {
                     Poll::Ready(Some(Ok(value))) => this.latest.update(Some(value), None),
                     Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
                     Poll::Ready(None) => {
@@ -130,6 +128,7 @@ where
             if let Some((left, right)) = pair {
                 return Poll::Ready(Some(Ok(Event::Record(Unkeyed, (left, right)))));
             }
+            ready!(this.turn.poll_go_on(cx));
         }
         if this.latest.can_emit(this.left_open, this.right_open) {
             Poll::Pending
@@ -173,11 +172,10 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
-            ready!(this.turn.poll_go_on(cx));
             // One value of the other input and one of the main one, so none can block the other.
             let mut other_is_busy = false;
             if this.other_open {
-                match this.other.poll_next_unpin(cx) {
+                match this.other.poll_record(cx) {
                     Poll::Ready(Some(Ok(value))) => {
                         this.latest = Some(value);
                         other_is_busy = true;
@@ -208,6 +206,7 @@ where
                 Poll::Pending if other_is_busy => {}
                 Poll::Pending => return Poll::Pending,
             }
+            ready!(this.turn.poll_go_on(cx));
         }
     }
 }

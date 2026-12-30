@@ -12,8 +12,8 @@ use std::hint::black_box;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
 use futures::stream;
+use futures::{StreamExt, TryStreamExt};
 use potok::prelude::*;
 use tokio::runtime::{Builder, Runtime as Tokio};
 
@@ -141,6 +141,25 @@ fn small_steps<const W: usize>() -> Vec<Variant> {
         }),
         variant("3 `map`", move |count| {
             total(source(count).pipeline().map(step).map(step).map(step))
+        }),
+        variant("3 `map`, read in a loop", move |count| async move {
+            let mut records = source(count).pipeline().map(step).map(step).map(step);
+            let mut total = 0_u64;
+            while let Some(record) = records.try_next().await.unwrap() {
+                total = total.wrapping_add(black_box(record).0[0]);
+            }
+            total
+        }),
+        variant("3 `map`, `into_events`", move |count| async move {
+            let records = source(count).pipeline().map(step).map(step).map(step);
+            let mut events = records.into_events();
+            let mut total = 0_u64;
+            while let Some(event) = events.try_next().await.unwrap() {
+                if let Event::Record(_, record) = event {
+                    total = total.wrapping_add(black_box(record).0[0]);
+                }
+            }
+            total
         }),
         variant("3 `map` in a `graph`", move |count| {
             total(

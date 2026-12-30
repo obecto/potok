@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -140,6 +140,53 @@ fn a_busy_pipeline_can_be_cancelled() {
             assert!(sink.await.is_err());
         });
     });
+}
+
+/// The program reads in a loop of its own and never waits for anything else. The task is stopped by
+/// another one on the same thread.
+#[test]
+fn a_loop_over_a_busy_pipeline_can_be_cancelled() {
+    within_limit(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        runtime.unwrap().block_on(async {
+            let numbers = || {
+                stream::iter(0_u64..)
+                    .pipeline()
+                    .map(|x| x + 1)
+                    .map(|x| x - 1)
+            };
+            let read = Arc::new(AtomicU64::new(0));
+
+            let seen = read.clone();
+            let mut records = numbers();
+            let records = tokio::spawn(async move {
+                while let Some(x) = records.try_next().await.unwrap() {
+                    assert_eq!(x, seen.fetch_add(1, Ordering::SeqCst), "none is lost");
+                }
+            });
+            stop(records, &read).await;
+
+            let seen = read.clone();
+            let mut events = numbers().into_events();
+            let events = tokio::spawn(async move {
+                while let Some(event) = events.try_next().await.unwrap() {
+                    let x = seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(event, Event::Record(potok::Unkeyed, x), "none is lost");
+                }
+            });
+            stop(events, &read).await;
+        });
+    });
+
+    /// Lets the task read for a few turns, then stops it.
+    async fn stop(task: tokio::task::JoinHandle<()>, read: &AtomicU64) {
+        while read.load(Ordering::SeqCst) < 1000 && !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        read.store(0, Ordering::SeqCst);
+    }
 }
 
 #[test]

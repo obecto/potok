@@ -1,5 +1,5 @@
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -56,21 +56,25 @@ where
     /// Reads the next item, unless there is one already or the input has nothing ready.
     ///
     /// Leaves out a signal that is older than the last item or repeats it, as it says nothing new.
-    fn fill(&mut self, turn: &mut Turn, cx: &mut Context<'_>) -> Poll<()> {
+    /// After many of them the input counts as one with nothing ready, so it cannot hold back an
+    /// item of the other input whose turn has come.
+    fn fill(&mut self, turn: &mut Turn, cx: &mut Context<'_>) {
         while self.head.is_none() && !self.ended {
             let Poll::Ready(item) = self.source.poll_next_unpin(cx) else {
-                return Poll::Ready(());
+                return;
             };
             let place = match &item {
                 None => {
                     self.ended = true;
-                    return Poll::Ready(());
+                    return;
                 }
                 Some(Ok(Event::Record(key, _))) => Some(Place(key.clone(), Kind::Record)),
                 Some(Ok(Event::CompleteTo(key))) => {
                     let place = Some(Place(key.clone(), Kind::Signal));
                     if place <= self.place {
-                        ready!(turn.poll_go_on(cx));
+                        if turn.poll_go_on(cx).is_pending() {
+                            return;
+                        }
                         continue;
                     }
                     place
@@ -80,7 +84,6 @@ where
             self.place = place;
             self.head = item;
         }
-        Poll::Ready(())
     }
 
     /// An error stands where the record that failed would stand. Without a known record it comes
@@ -121,16 +124,16 @@ where
     /// Reads the next item of each input that has one, without a signal that was sent already.
     ///
     /// This drops at most one signal of each input, because the next one of that input is later.
-    fn fill(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn fill(&mut self, cx: &mut Context<'_>) {
         loop {
-            ready!(self.left.fill(&mut self.turn, cx));
-            ready!(self.right.fill(&mut self.turn, cx));
+            self.left.fill(&mut self.turn, cx);
+            self.right.fill(&mut self.turn, cx);
             if self.left.repeats(&self.complete) {
                 self.left.head = None;
             } else if self.right.repeats(&self.complete) {
                 self.right.head = None;
             } else {
-                return Poll::Ready(());
+                return;
             }
         }
     }
@@ -163,7 +166,7 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        ready!(this.fill(cx));
+        this.fill(cx);
         let item = if this.left_is_next() {
             this.left.head.take()
         } else if this.right_is_next() {

@@ -18,7 +18,7 @@ use crate::watch::{Source, Steps};
 pub(crate) struct JoinAsOf<S, R, K, A, B> {
     main: Fused<S>,
     other: Fused<R>,
-    /// The time of the last item of the main input. The other input is read up to it and one item
+    /// The latest time of the main input so far. The other input is read up to it and one item
     /// further, but not more, because a later value may be too late for the next main record.
     time: Option<K>,
     /// The main record with this time, until the other input is complete up to it.
@@ -108,7 +108,10 @@ where
                         this.waiting = Some(value);
                     }
                     Poll::Ready(Some(Ok(Event::CompleteTo(key)))) => {
-                        this.time = Some(key.clone());
+                        // An older signal says nothing new, and the time never goes back.
+                        if this.time.as_ref().is_none_or(|time| *time < key) {
+                            this.time = Some(key.clone());
+                        }
                         return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
                     }
                     Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),

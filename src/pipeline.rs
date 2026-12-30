@@ -508,6 +508,21 @@ where
     /// # }).unwrap();
     /// ```
     ///
+    /// The type of the distance follows from the type of the key, so that one must be known. If the
+    /// keys are bare numbers, name it, here with `1_u64`:
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let times = futures::stream::iter([1_u64, 4, 2]).pipeline();
+    /// let sorted = times.sort_by_time(|time| *time, 3, 100);
+    /// assert_eq!(sorted.try_collect::<Vec<_>>().await?, [1, 2, 4]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
     /// # Panics
     ///
     /// If the capacity is 0.
@@ -829,9 +844,9 @@ where
     /// of this stream and ends with it.
     ///
     /// Only the records of this stream wait for the other one. An error of the other stream comes
-    /// out when a record needs a value from that time or later. So if this stream is quiet, the
-    /// error comes with its next record. If the other stream ends without a value, the result ends
-    /// at the next record of this one whose time was not already complete there.
+    /// out with the first record of this one at or after the time of the failure, so not while this
+    /// stream is quiet. If the other stream ends without a value, the result ends at the first
+    /// record of this one whose time was not already complete there.
     ///
     /// ```
     /// use futures::TryStreamExt;

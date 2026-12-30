@@ -160,6 +160,32 @@ fn a_signal_of_the_main_input_lets_the_other_one_go_on() {
     }
 }
 
+/// The main input goes on only after the other one has got rid of its records up to 4.
+#[test]
+fn an_older_signal_does_not_hold_the_other_input_back() {
+    use Event::{CompleteTo, Record};
+    for seed in 0..64 {
+        let rt = TestRuntime::new(seed);
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let main = stream::iter([CompleteTo(10), CompleteTo(1)]).chain(stream::once(async {
+            rx.await.unwrap();
+            Record(11, 11)
+        }));
+        let other = stream::iter([2, 3, 4]).inspect(move |x| {
+            if *x == 4 {
+                tx.take().unwrap().send(()).unwrap();
+            }
+        });
+        let other = other.keyed(|x| *x).buffer_on(1, rt.clone());
+        let events = potok::from_events(main).join_as_of(other).into_events();
+        let events: Vec<_> = rt.run(events.try_collect()).unwrap();
+        // Both signals still go on.
+        let expected = [CompleteTo(10), CompleteTo(1), Record(11, (11, 4))];
+        assert_eq!(events, expected);
+    }
+}
+
 fn error_of<T>(pipeline: Pipeline<impl potok::Source<Key = u8, Record = T>>) -> Error {
     TestRuntime::new(0).run(pipeline.sink(drop)).unwrap_err()
 }

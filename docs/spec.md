@@ -279,10 +279,10 @@ from before that time, give the other input a key that is later by the smallest 
 
 Only a record of the main input waits for the other one. The signals, the end and an error of the main input
 come through in their place. An error of the other input comes out when a main record needs a value from that
-time or later. If it has no time, its place is right after the last record or signal of that input. If the
-other input ends without a record, the stream ends at the next main record. So the result never depends on
-which input is faster. If the main input is quiet, whoever [watches](#watching) the pipeline still learns of the
-failure at once.
+time or later. If it has no time, its place is right after the last record or signal of that input. If the other
+input ends without a record, the stream ends at the first main record whose time that input had not declared
+complete. Main records before it are skipped. So the result never depends on which input is faster. If the main
+input is quiet, whoever [watches](#watching) the pipeline still learns of the failure at once.
 
 `join_within` reads the input that is behind in time, so it holds only records that can still find a pair.
 If one input has more of them than the capacity, that is an error, because waiting would never free any room.

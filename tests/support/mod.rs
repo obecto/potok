@@ -21,6 +21,7 @@ pub struct TestRuntime(Arc<Mutex<State>>);
 struct State {
     start: Instant,
     now: Duration,
+    clock_reads: usize,
     random: u64,
     tasks: Vec<Task>,
     sleepers: Vec<(Duration, Waker)>,
@@ -50,6 +51,7 @@ impl TestRuntime {
         let state = State {
             start: Instant::now(),
             now: Duration::ZERO,
+            clock_reads: 0,
             random: seed,
             tasks: vec![],
             sleepers: vec![],
@@ -60,6 +62,11 @@ impl TestRuntime {
     /// How far the clock has moved.
     pub fn elapsed(&self) -> Duration {
         self.0.lock().unwrap().now
+    }
+
+    /// How often potok has asked for the time.
+    pub fn clock_reads(&self) -> usize {
+        self.0.lock().unwrap().clock_reads
     }
 
     /// Runs `main` and all tasks. Only woken tasks are polled, so a lost wake-up shows as a stall.
@@ -176,8 +183,50 @@ impl Runtime for TestRuntime {
     }
 
     fn now(&self) -> Instant {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        state.clock_reads += 1;
         state.start + state.now
+    }
+}
+
+/// Keeps the only task of a pipeline, so the test itself polls or drops it. Its clock is the real one.
+#[derive(Clone, Default)]
+pub struct OneTask(Arc<Mutex<Option<BoxFuture<'static, ()>>>>);
+
+impl OneTask {
+    /// Polls the task, if it has not completed.
+    pub fn poll(&self, waker: &Waker) {
+        let Some(mut task) = self.0.lock().unwrap().take() else {
+            return;
+        };
+        if task
+            .as_mut()
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+        {
+            *self.0.lock().unwrap() = Some(task);
+        }
+    }
+
+    /// Drops the task, as a runtime does that shuts down.
+    pub fn stop(&self) {
+        let task = self.0.lock().unwrap().take();
+        drop(task);
+    }
+}
+
+impl Runtime for OneTask {
+    fn spawn(&self, task: BoxFuture<'static, ()>) {
+        let before = self.0.lock().unwrap().replace(task);
+        assert!(before.is_none(), "the pipeline has one task");
+    }
+
+    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+        unimplemented!("nothing sleeps here")
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 

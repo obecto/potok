@@ -50,6 +50,8 @@ struct Entry {
 
 /// The part of a buffer that a watcher can reach from another task.
 pub(crate) trait Meter: Send + Sync {
+    /// Somebody watches from now on.
+    fn watch(&self);
     fn state(&self) -> BufferState;
 }
 
@@ -71,8 +73,9 @@ impl Steps {
 /// Shows how far a pipeline is and where it is held up. It comes from
 /// [`Pipeline::watch`](crate::Pipeline::watch).
 ///
-/// It can be cloned and used from any task or thread, also after the pipeline has ended. It keeps no
-/// records.
+/// It can be cloned and used from any task or thread, also after the pipeline has ended. Until it is
+/// dropped it keeps the last key of each buffer, with everything that the key holds, but not the
+/// records that wait there.
 #[derive(Clone)]
 pub struct Watch(Arc<Steps>);
 
@@ -80,6 +83,8 @@ impl Watch {
     pub(crate) fn new(source: &impl Source) -> Self {
         let mut steps = Steps::default();
         source.list(&mut steps);
+        let meters = steps.0.iter().filter_map(|entry| entry.meter.as_ref());
+        meters.for_each(|meter| meter.watch());
         Self(Arc::new(steps))
     }
 
@@ -122,7 +127,9 @@ pub struct BufferState {
     /// For how long the steps before the buffer have been waiting for room, or `None` if there is
     /// room.
     ///
-    /// They wait before they read the next record, so potok does not know whether there is one.
+    /// They wait before they read the next record, so potok does not know whether there is one. A
+    /// wait that began before the first call of [`watch`](crate::Pipeline::watch) counts from that
+    /// call.
     pub blocked: Option<Duration>,
     /// The key of the last record that the steps after the buffer have finished with, in its `Debug`
     /// form. `None` if there is no such record yet, or if the stream has no keys.

@@ -2,16 +2,18 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::task::noop_waker_ref;
 use potok::ErrorKind;
 use potok::prelude::*;
 use proptest::prelude::*;
-use support::{TestRuntime, delayed};
+use support::{OneTask, TestRuntime, delayed};
 
 /// An endless source that counts how many records were taken from it.
 fn counted() -> (
@@ -82,6 +84,32 @@ fn dropping_stops_a_task_that_waits_for_room() {
     drop(numbers);
     assert_eq!(rt.settle(), 0);
     assert_eq!(taken.load(Ordering::SeqCst), before);
+}
+
+/// The reader goes while the source, which always has a record ready, makes one. The task must not ask
+/// for another, because a source or a step can have side effects.
+#[test]
+fn nothing_is_read_after_the_reader_has_gone() {
+    for capacity in [2, 1000] {
+        let task = OneTask::default();
+        let reader: Arc<Mutex<Option<Box<dyn Any + Send>>>> = Arc::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gone, counter) = (reader.clone(), calls.clone());
+        let numbers = stream::iter(0..).pipeline().map(move |x| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if x == 1 {
+                drop(gone.lock().unwrap().take());
+            }
+        });
+        let mut numbers = numbers.buffer_on(capacity, task.clone()).boxed();
+        assert!(numbers.next().now_or_never().is_none(), "it only starts");
+        *reader.lock().unwrap() = Some(Box::new(numbers));
+        for _ in 0..3 {
+            task.poll(noop_waker_ref());
+        }
+        assert!(reader.lock().unwrap().is_none(), "`map` dropped it");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "capacity {capacity}");
+    }
 }
 
 #[test]

@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Instant;
 
@@ -32,14 +32,19 @@ struct Shared<K, T, R> {
     queue: Mutex<Queue<K, T>>,
     capacity: usize,
     runtime: R,
+    /// The time when somebody first asked to watch. Before that the clock is not read: a buffer can
+    /// be full at every record, and then this costs a noticeable part of its time.
+    watched: OnceLock<Instant>,
 }
 
 struct Queue<K, T> {
     messages: VecDeque<Message<K, T>>,
     /// Set while the reader waits for a message.
     reader: Option<Waker>,
-    /// Set while the writer waits for room, with the time when it began to wait.
-    writer: Option<(Waker, Instant)>,
+    /// Set while the writer waits for room.
+    writer: Option<Waker>,
+    /// When this wait began, if somebody was already watching then.
+    since: Option<Instant>,
     reader_is_gone: bool,
     writer_is_gone: bool,
     /// The key of the last record that the reader has finished with.
@@ -47,8 +52,9 @@ struct Queue<K, T> {
 }
 
 impl<K, T, R> Shared<K, T, R> {
-    /// The only code of the program that runs under the lock is the `clone` of a key for a watcher.
-    /// It changes nothing, so the queue is intact even after a panic there.
+    /// The only code from outside potok that runs under the lock is the `clone` of a key for a
+    /// watcher. It changes nothing, so the queue is intact even after a panic there. Records, keys
+    /// and wakers are dropped after the lock, because their code may look at the pipeline.
     fn lock(&self) -> MutexGuard<'_, Queue<K, T>> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -60,12 +66,18 @@ where
     T: Send,
     R: Runtime,
 {
+    fn watch(&self) {
+        self.watched.get_or_init(|| self.runtime.now());
+    }
+
     fn state(&self) -> BufferState {
         let queue = self.lock();
         let filled = queue.messages.len();
-        let since = queue.writer.as_ref().map(|(_, since)| *since);
+        let waits = queue.writer.is_some();
+        let since = queue.since.or(self.watched.get().copied());
         let key = queue.processed.clone();
         drop(queue);
+        let since = since.filter(|_| waits);
         BufferState {
             capacity: self.capacity,
             filled,
@@ -102,12 +114,14 @@ where
                 messages: VecDeque::new(),
                 reader: None,
                 writer: None,
+                since: None,
                 reader_is_gone: false,
                 writer_is_gone: false,
                 processed: None,
             }),
             capacity,
             runtime,
+            watched: OnceLock::new(),
         });
         let mut steps = Steps::default();
         source.list(&mut steps);
@@ -169,7 +183,7 @@ where
     T: Send + 'static,
     R: Runtime,
 {
-    let (task, handle) = abortable(fill(source, Writer(shared.clone())));
+    let (task, handle) = abortable(fill(source, Writer::new(shared.clone())));
     shared.runtime.spawn(Box::pin(async {
         // The only possible error says that the reader is gone.
         let _ = task.await;
@@ -178,12 +192,13 @@ where
         shared,
         next: None,
         unfinished: None,
+        spare: None,
         task: handle,
     }
 }
 
 /// Moves the items of the source into the buffer.
-async fn fill<S, K, T, R>(mut source: Fused<S>, writer: Writer<K, T, R>)
+async fn fill<S, K, T, R>(mut source: Fused<S>, mut writer: Writer<K, T, R>)
 where
     S: Source<Key = K, Record = T>,
     R: Runtime,
@@ -192,9 +207,9 @@ where
     loop {
         poll_fn(|cx| turn.poll_go_on(cx)).await;
         // Room comes first: a record that is read earlier would wait outside the buffer.
-        if !writer.has_room() {
-            let since = writer.0.runtime.now();
-            poll_fn(|cx| writer.poll_room(since, cx)).await;
+        // Without a reader none may be read at all, because a source can have side effects.
+        if !poll_fn(|cx| writer.poll_room(cx)).await {
+            return;
         }
         let message = source.next().await;
         let last = !matches!(message, Some(Ok(_)));
@@ -208,26 +223,59 @@ where
     }
 }
 
-struct Writer<K, T, R>(Arc<Shared<K, T, R>>);
+/// Puts a waker for this poll into `spare`, unless it is there already.
+///
+/// Each side does this before it takes the lock. To wait, it swaps its spare with the waker in the
+/// queue, so no waker is cloned or dropped under the lock, and one lock is enough.
+fn prepare(spare: &mut Option<Waker>, cx: &Context<'_>) {
+    if !matches!(spare, Some(waker) if waker.will_wake(cx.waker())) {
+        *spare = Some(cx.waker().clone());
+    }
+}
 
-impl<K, T, R> Writer<K, T, R> {
-    fn has_room(&self) -> bool {
-        self.0.lock().messages.len() < self.0.capacity
+struct Writer<K, T, R> {
+    shared: Arc<Shared<K, T, R>>,
+    spare: Option<Waker>,
+}
+
+impl<K, T, R: Runtime> Writer<K, T, R> {
+    fn new(shared: Arc<Shared<K, T, R>>) -> Self {
+        Self {
+            shared,
+            spare: None,
+        }
     }
 
-    /// `since` is the time when the writer found no room.
-    fn poll_room(&self, since: Instant, cx: &mut Context<'_>) -> Poll<()> {
-        let mut queue = self.0.lock();
-        if queue.messages.len() < self.0.capacity {
-            return Poll::Ready(());
+    /// Waits for room. Returns `false` if the reader is gone, so nobody will take another record.
+    fn poll_room(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        prepare(&mut self.spare, cx);
+        let mut queue = self.shared.lock();
+        if !self.is_full(&queue) {
+            return Poll::Ready(!queue.reader_is_gone);
         }
-        queue.writer = Some((cx.waker().clone(), since));
+        // A task that is only polled again goes on with the same wait.
+        if queue.writer.is_none() && self.shared.watched.get().is_some() {
+            // The clock is not read under the lock, so the reader can make room in the meantime.
+            drop(queue);
+            let now = self.shared.runtime.now();
+            queue = self.shared.lock();
+            if !self.is_full(&queue) {
+                return Poll::Ready(!queue.reader_is_gone);
+            }
+            queue.since = Some(now);
+        }
+        mem::swap(&mut queue.writer, &mut self.spare);
         Poll::Pending
+    }
+
+    /// The queue of a reader that is gone is empty and stays so.
+    fn is_full(&self, queue: &Queue<K, T>) -> bool {
+        queue.messages.len() >= self.shared.capacity
     }
 
     /// Returns whether the reader was waiting for this.
     fn send(&self, message: Message<K, T>) -> bool {
-        let mut queue = self.0.lock();
+        let mut queue = self.shared.lock();
         if queue.reader_is_gone {
             // The message is dropped, but not under the lock.
             drop(queue);
@@ -242,10 +290,13 @@ impl<K, T, R> Writer<K, T, R> {
 
 impl<K, T, R> Drop for Writer<K, T, R> {
     fn drop(&mut self) {
-        let mut queue = self.0.lock();
+        let mut queue = self.shared.lock();
         queue.writer_is_gone = true;
+        // A task that the runtime has dropped does not wait any more.
+        let waiting = queue.writer.take();
         let reader = queue.reader.take();
         drop(queue);
+        drop(waiting);
         if let Some(reader) = reader {
             reader.wake();
         }
@@ -260,6 +311,7 @@ struct Reader<K, T, R> {
     /// The key of the record that went out last. When the next one is asked for, the steps after the
     /// buffer have finished with it.
     unfinished: Option<K>,
+    spare: Option<Waker>,
     task: AbortHandle,
 }
 
@@ -277,6 +329,7 @@ impl<K: Key, T, R> Reader<K, T, R> {
     }
 
     fn poll_queue(&mut self, cx: &mut Context<'_>) -> Poll<Option<Message<K, T>>> {
+        prepare(&mut self.spare, cx);
         // Declared before the guard, so the key that it replaces is not dropped under the lock.
         let mut processed = self.unfinished.take();
         let mut queue = self.shared.lock();
@@ -287,12 +340,12 @@ impl<K: Key, T, R> Reader<K, T, R> {
             if queue.writer_is_gone {
                 return Poll::Ready(None);
             }
-            queue.reader = Some(cx.waker().clone());
+            mem::swap(&mut queue.reader, &mut self.spare);
             return Poll::Pending;
         };
         let writer = queue.writer.take();
         drop(queue);
-        let Some((writer, _)) = writer else {
+        let Some(writer) = writer else {
             return Poll::Ready(Some(message));
         };
         self.next = Some(message);

@@ -4,14 +4,16 @@ mod support;
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::task::noop_waker_ref;
 use potok::prelude::{Event, IntoPipeline, Pipeline, Runtime, merge, stream as function, union};
 use potok::{BufferState, Source, Watch};
 use proptest::prelude::*;
-use support::{TestRuntime, delayed};
+use support::{OneTask, TestRuntime, delayed, within_limit};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -208,6 +210,34 @@ fn a_buffer_shows_its_level_the_wait_and_the_last_key() {
     );
 }
 
+/// Reading the clock for each record would cost time that only a watcher has a use for.
+#[test]
+fn nobody_reads_the_clock_until_somebody_watches() {
+    let rt = TestRuntime::new(1);
+    let mut numbers = stream::iter(0..).pipeline().buffer_on(2, rt.clone());
+    for _ in 0..10 {
+        rt.run(numbers.try_next()).unwrap();
+        rt.settle();
+        rt.run(rt.sleep(SECOND));
+    }
+    assert_eq!(rt.clock_reads(), 0);
+
+    // The task has been waiting for a second, but nobody has measured that.
+    let watch = numbers.watch();
+    assert_eq!(only_buffer(&watch), (2, 2, Some(0), None));
+    rt.run(rt.sleep(3 * SECOND));
+    numbers.watch();
+    assert_eq!(
+        only_buffer(&watch).2,
+        Some(3),
+        "a second watcher changes nothing"
+    );
+    rt.run(numbers.try_next()).unwrap();
+    rt.settle();
+    rt.run(rt.sleep(SECOND));
+    assert_eq!(only_buffer(&watch).2, Some(1), "a new wait");
+}
+
 /// A wait ends when there is room, not when the task before the buffer notices it.
 #[test]
 fn a_wait_ends_as_soon_as_there_is_room() {
@@ -268,6 +298,98 @@ fn another_task_can_watch() {
         rt.sleep(10 * SECOND).await;
     });
     assert_eq!(*levels.lock().unwrap(), [4; 5]);
+}
+
+/// Looks at the pipeline when it is used and when the last copy of it is dropped.
+struct Looking(Watch);
+
+impl Looking {
+    fn waker(watch: &Watch) -> Waker {
+        Arc::new(Self(watch.clone())).into()
+    }
+}
+
+impl Wake for Looking {
+    fn wake(self: Arc<Self>) {
+        self.0.steps();
+    }
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.0.steps();
+    }
+}
+
+/// The code of a waker belongs to the program or its runtime, so it must not run under a lock.
+#[test]
+fn a_waker_can_look_at_the_pipeline() {
+    within_limit(|| {
+        // Each poll of the reader puts a new waker in the place of the last one.
+        let task = OneTask::default();
+        let mut quiet = stream::pending::<i32>()
+            .pipeline()
+            .buffer_on(1, task.clone());
+        let watch = quiet.watch();
+        for _ in 0..3 {
+            let waker = Looking::waker(&watch);
+            let next = quiet.poll_next_unpin(&mut Context::from_waker(&waker));
+            assert!(next.is_pending());
+        }
+        drop(quiet);
+        task.stop();
+
+        // The same for the task, which waits for room from its second poll on.
+        let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
+        let watch = numbers.watch();
+        let read = |numbers: &mut Pipeline<_>| {
+            let waker = Looking::waker(&watch);
+            let _ = numbers.poll_next_unpin(&mut Context::from_waker(&waker));
+        };
+        read(&mut numbers);
+        for _ in 0..4 {
+            task.poll(&Looking::waker(&watch));
+        }
+        assert!(only_buffer(&watch).2.is_some(), "it waits");
+        read(&mut numbers);
+        assert!(only_buffer(&watch).2.is_none(), "there is room");
+        task.poll(&Looking::waker(&watch));
+        task.poll(&Looking::waker(&watch));
+        assert!(only_buffer(&watch).2.is_some(), "it waits again");
+        drop(numbers);
+        task.stop();
+    });
+}
+
+/// A runtime may poll a task without a reason. The wait began at the call of `watch` or before, and
+/// must not start anew.
+#[test]
+fn a_poll_without_a_reason_does_not_start_a_new_wait() {
+    let task = OneTask::default();
+    let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
+    assert!(numbers.next().now_or_never().is_none(), "it only starts");
+    task.poll(noop_waker_ref());
+    task.poll(noop_waker_ref());
+    let watch = numbers.watch();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(5));
+        task.poll(noop_waker_ref());
+    }
+    let blocked = buffers(&watch)[0].blocked.unwrap();
+    assert!(blocked >= Duration::from_millis(15), "{blocked:?}");
+}
+
+#[test]
+fn a_task_that_was_stopped_does_not_wait() {
+    let task = OneTask::default();
+    let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
+    let watch = numbers.watch();
+    assert!(numbers.next().now_or_never().is_none(), "it only starts");
+    task.poll(noop_waker_ref());
+    task.poll(noop_waker_ref());
+    assert!(only_buffer(&watch).2.is_some());
+    task.stop();
+    assert_eq!(only_buffer(&watch), (1, 1, None, None));
 }
 
 /// A handle that is kept for longer than the pipeline must not keep its records.

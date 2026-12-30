@@ -13,8 +13,8 @@ use futures::future::{self, Either, FutureExt};
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use futures::task::noop_waker_ref;
 use futures::{Future, Stream};
-use potok::ErrorKind;
 use potok::prelude::{Event, IntoPipeline, merge, stream as function};
+use potok::{BoxError, ErrorKind, Out};
 use support::{TestRuntime, delayed, within_limit};
 
 #[derive(Clone, Default)]
@@ -196,6 +196,61 @@ fn a_record_that_was_handed_over_goes_out() {
         let all: Vec<_> = TestRuntime::new(0).run(numbers.try_collect()).unwrap();
         assert_eq!(all, [1, 3]);
     });
+}
+
+/// The room is free again when the function stops waiting, but nothing asked for it since.
+#[test]
+fn a_record_that_found_no_room_is_dropped() {
+    let numbers = function(async |out| {
+        once(out.send(1)).await;
+        let mut second = Box::pin(out.send(2));
+        once(&mut second).await;
+        // The reader takes the first record here.
+        let mut waited = false;
+        future::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            match std::mem::replace(&mut waited, true) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        })
+        .await;
+        drop(second);
+        out.send(3).await;
+        Ok(())
+    });
+    let all: Vec<_> = TestRuntime::new(0).run(numbers.try_collect()).unwrap();
+    assert_eq!(all, [1, 3]);
+}
+
+/// A function with a name, here for records that borrow.
+#[test]
+fn a_named_function_can_be_a_stream() {
+    async fn words(out: &mut Out<'_, &str>) -> Result<(), BoxError> {
+        out.send("one").await;
+        send_two(out).await
+    }
+    async fn send_two(out: &mut Out<'_, &str>) -> Result<(), BoxError> {
+        out.send("two").await;
+        Ok(())
+    }
+    let all: Vec<_> = TestRuntime::new(0)
+        .run(function(words).try_collect())
+        .unwrap();
+    assert_eq!(all, ["one", "two"]);
+}
+
+#[test]
+fn records_can_borrow() {
+    let text = String::from("one two");
+    let words = function(async |out| {
+        for word in text.split(' ') {
+            out.send(word).await;
+        }
+        Ok(())
+    });
+    let all: Vec<_> = TestRuntime::new(0).run(words.try_collect()).unwrap();
+    assert_eq!(all, ["one", "two"]);
 }
 
 /// Something else is ready first, each time after another part of the wait.

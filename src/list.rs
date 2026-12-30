@@ -1,5 +1,6 @@
 //! `merge` and `union` over a list of inputs.
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -105,7 +106,8 @@ where
 /// The records of all inputs in the order in which they arrive.
 ///
 /// Inputs that have a record ready take turns, so none can stop the others. The order can differ
-/// between runs, so the result has no keys. Use [`merge`] for a result that can be repeated. An
+/// between runs, so the result has no keys. It can also differ from the order of
+/// [`a.union(b).union(c)`](Pipeline::union). Use [`merge`] for a result that can be repeated. An
 /// empty list gives a stream that ends at once.
 ///
 /// An error has the position of its input in the list, see
@@ -129,19 +131,14 @@ pub fn union<S, K, T>(inputs: impl IntoIterator<Item = Pipeline<S>>) -> Pipeline
 where
     S: Stream<Item = EventResult<K, T>> + Unpin,
 {
-    Pipeline::new(UnionList {
-        inputs: inputs.into_iter().enumerate().collect(),
-        next: 0,
-    })
+    Pipeline::new(UnionList(inputs.into_iter().enumerate().collect()))
 }
 
 /// The stream of [`union`].
-pub struct UnionList<S> {
-    /// The inputs that have not ended, with their positions in the list.
-    inputs: Vec<(usize, Pipeline<S>)>,
-    /// Which of them is asked first.
-    next: usize,
-}
+pub struct UnionList<S>(
+    /// The inputs that have not ended, with their positions in the list. The front one is next.
+    VecDeque<(usize, Pipeline<S>)>,
+);
 
 impl<S, K, T> Stream for UnionList<S>
 where
@@ -150,30 +147,27 @@ where
     type Item = EventResult<Unkeyed, T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        let mut waiting = 0;
-        while waiting < this.inputs.len() {
-            if this.next >= this.inputs.len() {
-                this.next = 0;
-            }
-            let (index, input) = &mut this.inputs[this.next];
-            let item = match input.poll_record(cx) {
-                Poll::Ready(Some(Ok(value))) => Ok(Event::Record(Unkeyed, value)),
-                Poll::Ready(Some(Err(error))) => Err(error.at_input(*index)),
-                Poll::Ready(None) => {
-                    drop(this.inputs.remove(this.next));
-                    continue;
-                }
-                Poll::Pending => {
-                    this.next += 1;
-                    waiting += 1;
-                    continue;
-                }
+        let inputs = &mut self.0;
+        // Each input is asked once, so that each one that has nothing ready can wake the reader.
+        for _ in 0..inputs.len() {
+            let Some((index, input)) = inputs.front_mut() else {
+                break;
             };
-            this.next += 1;
-            return Poll::Ready(Some(item));
+            let item = match input.poll_record(cx) {
+                Poll::Ready(Some(Ok(value))) => Some(Ok(Event::Record(Unkeyed, value))),
+                Poll::Ready(Some(Err(error))) => Some(Err(error.at_input(*index))),
+                Poll::Ready(None) => {
+                    inputs.pop_front();
+                    continue;
+                }
+                Poll::Pending => None,
+            };
+            inputs.rotate_left(1);
+            if item.is_some() {
+                return Poll::Ready(item);
+            }
         }
-        if this.inputs.is_empty() {
+        if inputs.is_empty() {
             Poll::Ready(None)
         } else {
             Poll::Pending

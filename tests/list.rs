@@ -3,8 +3,12 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
 use futures::future;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use futures::task::noop_waker_ref;
 use potok::prelude::{Event, IntoPipeline, Pipeline, merge, stream as function, union};
 use potok::{Error, ErrorKind, EventResult};
 use proptest::prelude::*;
@@ -159,6 +163,39 @@ fn inputs_that_are_always_ready_take_turns() {
     let (start, rest) = sounds.split_at(8);
     assert_eq!(start, "abcabcac");
     assert_eq!(rest, "ac".repeat(496));
+}
+
+/// An input that is not asked cannot wake the reader. A round can start at any input, and any of them
+/// can end in it.
+#[test]
+fn every_input_is_asked_once_in_a_round() {
+    const COUNT: usize = 5;
+    for (start, ended) in (0..COUNT).flat_map(|start| (0..1 << COUNT).map(move |x| (start, x))) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        // The inputs before `start` have a record, so the next round starts there.
+        let inputs = (0..COUNT).map(|input| {
+            let asked = asked.clone();
+            let mut record = (input < start).then_some(input);
+            let events = stream::poll_fn(move |_| {
+                asked.lock().unwrap().push(input);
+                match record.take() {
+                    None if ended & (1 << input) == 0 => Poll::Pending,
+                    record => Poll::Ready(record),
+                }
+            });
+            events.pipeline()
+        });
+        let mut all = union(inputs);
+        let mut poll = || all.poll_next_unpin(&mut Context::from_waker(noop_waker_ref()));
+        for input in 0..start {
+            assert!(matches!(poll(), Poll::Ready(Some(Ok(x))) if x == input));
+        }
+        asked.lock().unwrap().clear();
+        let everything_ended = ended == (1 << COUNT) - 1;
+        assert_eq!(poll().is_ready(), everything_ended);
+        let round: Vec<_> = (start..COUNT).chain(0..start).collect();
+        assert_eq!(*asked.lock().unwrap(), round, "{ended:05b} ended");
+    }
 }
 
 #[test]

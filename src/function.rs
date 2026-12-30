@@ -22,6 +22,9 @@ use crate::pipeline::Pipeline;
 ///
 /// The records have no time. Name it with [`keyed`](Pipeline::keyed) if they are in order.
 ///
+/// A panic in the function reaches the reader. A record that was handed over in the same step, and
+/// that the reader has not received yet, is then lost.
+///
 /// ```
 /// use futures::TryStreamExt;
 /// use potok::prelude::*;
@@ -64,42 +67,60 @@ use crate::pipeline::Pipeline;
 ///     Ok(())
 /// });
 /// ```
+///
+/// Nor can a function inside another one exchange the two, because a record would then go to a
+/// stream that has ended:
+///
+/// ```compile_fail
+/// # use potok::prelude::*;
+/// let numbers = stream(async |outer| {
+///     let nested = stream(async |inner| {
+///         std::mem::swap(outer, inner);
+///         Ok(())
+///     });
+///     nested.sink(drop).await?;
+///     outer.send(42).await;
+///     Ok(())
+/// });
+/// ```
 #[track_caller]
 pub fn stream<T, F>(
     function: F,
 ) -> Pipeline<impl Stream<Item = EventResult<Unkeyed, T>> + Unpin + use<T, F>>
 where
-    F: AsyncFnOnce(&mut Out<T>) -> Result<(), BoxError>,
+    F: for<'a> AsyncFnOnce(&mut Out<'a, T>) -> Result<(), BoxError>,
 {
     let slot = Arc::new(Mutex::new(Slot {
         record: None,
         sender: None,
     }));
-    let mut out = Out(slot.clone());
+    let inner = slot.clone();
     Pipeline::new(Function {
-        body: Some(Box::pin(async move { function(&mut out).await })),
+        body: Some(Box::pin(async move { function(&mut Out(&inner)).await })),
         slot,
         error: None,
         step: Step::here("stream"),
     })
 }
 
-/// Sends the records of a [`stream`].
-pub struct Out<T>(Shared<T>);
+/// Sends the records of a [`stream`]. A named function takes it as `&mut Out<'_, T>`.
+///
+/// The lifetime belongs to one stream, so `Out`s of two streams cannot be exchanged.
+pub struct Out<'a, T>(&'a Mutex<Slot<T>>);
 
-impl<T> Out<T> {
+impl<T> Out<'_, T> {
     /// Hands over a record. Completes when the reader has taken it and asks for the next one.
     ///
     /// At most one record waits for the reader. For more room put a buffer after the stream.
     ///
-    /// The record is handed over when the future is polled for the first time. It then goes out
-    /// also if the function stops waiting, for example because another branch of a `select!` was
-    /// ready first. Only if it stops waiting while an earlier record still takes the room does
-    /// the new one stay unsent.
+    /// The function can stop waiting, for example because another branch of a `select!` was ready
+    /// first. The record is handed over at the first poll that finds room. If the function stops
+    /// waiting before that, the record is dropped, even if there is room by then. If it stops
+    /// after that, the record still goes out.
     pub async fn send(&mut self, record: T) {
         let mut record = Some(record);
         poll_fn(|cx| {
-            let mut slot = lock(&self.0);
+            let mut slot = lock(self.0);
             if slot.record.is_none() {
                 match record.take() {
                     Some(record) => slot.record = Some(record),
@@ -117,16 +138,16 @@ impl<T> Out<T> {
     }
 }
 
+/// Shared by a function and its reader. An `Out` only borrows it, because two owned shares could be
+/// exchanged.
 struct Slot<T> {
     record: Option<T>,
     /// Who waits in `send`.
     sender: Option<Waker>,
 }
 
-type Shared<T> = Arc<Mutex<Slot<T>>>;
-
 /// No code of the program runs under the lock.
-fn lock<T>(slot: &Shared<T>) -> MutexGuard<'_, Slot<T>> {
+fn lock<T>(slot: &Mutex<Slot<T>>) -> MutexGuard<'_, Slot<T>> {
     slot.lock().expect("nothing panics while it holds the lock")
 }
 
@@ -134,7 +155,7 @@ struct Function<T, B> {
     /// `None` after it has returned.
     body: Option<Pin<Box<B>>>,
     /// Empty between two polls, because each poll takes the record out.
-    slot: Shared<T>,
+    slot: Arc<Mutex<Slot<T>>>,
     /// Waits until the last record is out.
     error: Option<BoxError>,
     step: Step,

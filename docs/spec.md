@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 8 · 30 December 2026**
+**Draft 9 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -84,11 +84,15 @@ The function may use `?` on any error. An error ends the stream, as described in
 
 - **The function runs only while the stream is read.** `send` hands over one record and returns when the
   reader has taken it and asks for the next one. At most one record waits. `buffer(n)` adds room.
-- **The stream ends when the function returns.** The function only borrows `out`, so it cannot keep it or
-  give it to a task that goes on after the end. The compiler refuses such a program. `send` therefore
-  has no error to report.
-- **A record that was handed over goes out**, even if the function stops waiting for `send`, for example
-  because it waits for several things and another one was ready first. The next `send` waits for room.
+- **The stream ends when the function returns.** The function only borrows `out`, so it cannot keep it,
+  give it to a task that goes on after the end or exchange it with the `out` of another stream. The
+  compiler refuses such a program. `send` therefore has no error to report. A helper function that takes
+  `out` writes its type as `&mut Out<'_, T>`.
+- **A record is handed over when `send` is polled and finds room.** From then on it goes out, even if the
+  function stops waiting, for example because it waits for several things and another one was ready first.
+  The next `send` waits for room. If the function stops waiting before there was room, the record is
+  dropped together with the call.
+- **A panic in the function is the exception.** A record that was handed over in the same step is lost.
 
 ### Running a pipeline
 
@@ -192,8 +196,10 @@ Records of the same type from several streams become one stream. Every record co
 `merge` is the recommended default, because its result can be repeated.
 
 `merge` and `union` have two forms. The method joins two streams: `a.merge(b)`. The function takes a list of
-any length: `merge(inputs)`. It gives the same records in the same order as `a.merge(b).merge(c)`. An empty
-list gives a stream that ends at once, without an error.
+any length: `merge(inputs)`. An empty list gives a stream that ends at once, without an error.
+
+For `merge`, a list gives the same records in the same order as `a.merge(b).merge(c)`. For `union`, it gives
+the same records, but the order can differ from `a.union(b).union(c)`, because both work by arrival.
 
 The streams in a list must have the same Rust type. `boxed()` gives differently built pipelines one common
 type, at the price of an indirect call for each record.

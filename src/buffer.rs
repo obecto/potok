@@ -32,8 +32,7 @@ struct Shared<K, T, R> {
     queue: Mutex<Queue<K, T>>,
     capacity: usize,
     runtime: R,
-    /// The time when somebody first asked to watch. Before that the clock is not read: a buffer can
-    /// be full at every record, and then this costs a noticeable part of its time.
+    /// The time of the first call of `watch`, read after `Queue::measured` was set.
     watched: OnceLock<Instant>,
 }
 
@@ -43,7 +42,10 @@ struct Queue<K, T> {
     reader: Option<Waker>,
     /// Set while the writer waits for room.
     writer: Option<Waker>,
-    /// When this wait began, if somebody was already watching then.
+    /// Set by the first call of `watch`. Before that the clock is not read: a buffer can be full at
+    /// every record, and then this costs a noticeable part of its time.
+    measured: bool,
+    /// When this wait began. `None` if that was before `measured` was set, and so before `watched`.
     since: Option<Instant>,
     reader_is_gone: bool,
     writer_is_gone: bool,
@@ -53,8 +55,9 @@ struct Queue<K, T> {
 
 impl<K, T, R> Shared<K, T, R> {
     /// The only code from outside potok that runs under the lock is the `clone` of a key for a
-    /// watcher. It changes nothing, so the queue is intact even after a panic there. Records, keys
-    /// and wakers are dropped after the lock, because their code may look at the pipeline.
+    /// watcher. The documentation of `Key` says what it must not do. It changes nothing, so the queue
+    /// is intact even after a panic there. Records, keys and wakers are dropped after the lock,
+    /// because their code may look at the pipeline.
     fn lock(&self) -> MutexGuard<'_, Queue<K, T>> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -67,10 +70,18 @@ where
     R: Runtime,
 {
     fn watch(&self) {
-        self.watched.get_or_init(|| self.runtime.now());
+        self.watched.get_or_init(|| {
+            // A wait that begins after this line has its own start. Without it, one that begins
+            // while the clock is read would get the earlier time.
+            self.lock().measured = true;
+            self.runtime.now()
+        });
     }
 
     fn state(&self) -> BufferState {
+        // The wait that is found afterwards still goes on at this time, or has not begun yet. So it
+        // can be shown as slightly too short, but never as too long.
+        let now = self.runtime.now();
         let queue = self.lock();
         let filled = queue.messages.len();
         let waits = queue.writer.is_some();
@@ -81,7 +92,7 @@ where
         BufferState {
             capacity: self.capacity,
             filled,
-            blocked: since.map(|since| self.runtime.now().saturating_duration_since(since)),
+            blocked: since.map(|since| now.saturating_duration_since(since)),
             last_key: key.and_then(|key| key.describe()),
         }
     }
@@ -114,6 +125,7 @@ where
                 messages: VecDeque::new(),
                 reader: None,
                 writer: None,
+                measured: false,
                 since: None,
                 reader_is_gone: false,
                 writer_is_gone: false,
@@ -254,7 +266,7 @@ impl<K, T, R: Runtime> Writer<K, T, R> {
             return Poll::Ready(!queue.reader_is_gone);
         }
         // A task that is only polled again goes on with the same wait.
-        if queue.writer.is_none() && self.shared.watched.get().is_some() {
+        if queue.writer.is_none() && queue.measured {
             // The clock is not read under the lock, so the reader can make room in the meantime.
             drop(queue);
             let now = self.shared.runtime.now();

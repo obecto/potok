@@ -22,8 +22,8 @@ pub trait Runtime: Send + Sync + 'static {
 
     /// The current time, which never goes back.
     ///
-    /// potok only measures with it how long something waits, and only if somebody
-    /// [watches](crate::Pipeline::watch). It has no influence on the records.
+    /// potok only measures with it how long something waits, and reads it for a buffer only from the
+    /// first [`watch`](crate::Pipeline::watch) on. It has no influence on the records.
     fn now(&self) -> Instant;
 }
 
@@ -31,9 +31,10 @@ pub trait Runtime: Send + Sync + 'static {
 ///
 /// Reading a pipeline outside a Tokio runtime panics once it has a task to start.
 ///
-/// If a test pauses the clock of Tokio, only the threads of that runtime see the paused time. Call
-/// [`Watch::steps`](crate::Watch::steps) there, or [`blocked`](crate::BufferState::blocked) mixes
-/// the two clocks.
+/// If a test pauses the clock of Tokio, only code that runs in the context of that runtime sees the
+/// paused time. Call [`Pipeline::watch`](crate::Pipeline::watch) and
+/// [`Watch::steps`](crate::Watch::steps) both there, or [`blocked`](crate::BufferState::blocked)
+/// mixes the two clocks.
 #[cfg(feature = "tokio")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TokioRuntime;

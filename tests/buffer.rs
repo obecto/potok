@@ -91,7 +91,7 @@ fn dropping_stops_a_task_that_waits_for_room() {
 #[test]
 fn nothing_is_read_after_the_reader_has_gone() {
     for capacity in [2, 1000] {
-        let task = OneTask::default();
+        let task = OneTask::new();
         let reader: Arc<Mutex<Option<Box<dyn Any + Send>>>> = Arc::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let (gone, counter) = (reader.clone(), calls.clone());

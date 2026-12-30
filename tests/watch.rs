@@ -326,7 +326,7 @@ impl Drop for Looking {
 fn a_waker_can_look_at_the_pipeline() {
     within_limit(|| {
         // Each poll of the reader puts a new waker in the place of the last one.
-        let task = OneTask::default();
+        let task = OneTask::new();
         let mut quiet = stream::pending::<i32>()
             .pipeline()
             .buffer_on(1, task.clone());
@@ -365,23 +365,76 @@ fn a_waker_can_look_at_the_pipeline() {
 /// must not start anew.
 #[test]
 fn a_poll_without_a_reason_does_not_start_a_new_wait() {
-    let task = OneTask::default();
+    let task = OneTask::new();
     let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
     assert!(numbers.next().now_or_never().is_none(), "it only starts");
     task.poll(noop_waker_ref());
     task.poll(noop_waker_ref());
     let watch = numbers.watch();
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(5));
+        task.advance(SECOND);
         task.poll(noop_waker_ref());
     }
-    let blocked = buffers(&watch)[0].blocked.unwrap();
-    assert!(blocked >= Duration::from_millis(15), "{blocked:?}");
+    assert_eq!(only_buffer(&watch).2, Some(3));
+}
+
+/// The task can fill the buffer while another thread is inside the first call of `watch`.
+#[test]
+fn a_wait_does_not_begin_before_the_buffer_is_full() {
+    let task = OneTask::new();
+    let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
+    assert!(numbers.next().now_or_never().is_none(), "it only starts");
+    let other = task.clone();
+    task.replace_next_reading(move || {
+        let now = other.now();
+        other.advance(5 * SECOND);
+        other.poll(noop_waker_ref());
+        other.poll(noop_waker_ref());
+        now
+    });
+    let watch = numbers.watch();
+    assert_eq!(only_buffer(&watch), (1, 1, Some(0), None));
+    task.advance(SECOND);
+    assert_eq!(only_buffer(&watch).2, Some(1));
+}
+
+/// One wait can end and the next one begin while a watcher looks. No wait here is longer than two
+/// seconds, so nothing longer may be shown.
+#[test]
+fn a_wait_is_never_shown_as_longer_than_it_was() {
+    for the_clock_is_read_first in [false, true] {
+        let task = OneTask::new();
+        let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
+        let watch = numbers.watch();
+        assert!(numbers.next().now_or_never().is_none(), "it only starts");
+        task.poll(noop_waker_ref());
+        task.poll(noop_waker_ref());
+        task.advance(2 * SECOND);
+        assert_eq!(only_buffer(&watch).2, Some(2));
+
+        let numbers = Arc::new(Mutex::new(numbers));
+        let (other, reader) = (task.clone(), numbers.clone());
+        task.replace_next_reading(move || {
+            let first = other.now();
+            assert!(reader.lock().unwrap().next().now_or_never().is_none());
+            other.advance(5 * SECOND);
+            other.poll(noop_waker_ref());
+            other.poll(noop_waker_ref());
+            if the_clock_is_read_first {
+                first
+            } else {
+                other.now()
+            }
+        });
+        let blocked = only_buffer(&watch).2;
+        assert!(blocked <= Some(2), "{blocked:?}");
+        assert_eq!(only_buffer(&watch).2, Some(0), "a new wait");
+    }
 }
 
 #[test]
 fn a_task_that_was_stopped_does_not_wait() {
-    let task = OneTask::default();
+    let task = OneTask::new();
     let mut numbers = stream::iter(0..).pipeline().buffer_on(1, task.clone());
     let watch = numbers.watch();
     assert!(numbers.next().now_or_never().is_none(), "it only starts");

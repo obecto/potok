@@ -620,6 +620,9 @@ where
     /// visible, nor is what comes before [`into_events`](Self::into_events). Watch those pipelines
     /// separately.
     ///
+    /// The watcher clones the last key of a buffer while the buffer is locked. So the `Clone` of a
+    /// [`Key`] must not use the pipeline or its watcher, and should be cheap.
+    ///
     /// ```
     /// use futures::TryStreamExt;
     /// use potok::prelude::*;

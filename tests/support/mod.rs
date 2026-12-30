@@ -189,14 +189,38 @@ impl Runtime for TestRuntime {
     }
 }
 
-/// Keeps the only task of a pipeline, so the test itself polls or drops it. Its clock is the real one.
-#[derive(Clone, Default)]
-pub struct OneTask(Arc<Mutex<Option<BoxFuture<'static, ()>>>>);
+/// Keeps the only task of a pipeline, so the test itself polls or drops it, and moves the clock.
+#[derive(Clone)]
+pub struct OneTask {
+    task: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
+    clock: Arc<Mutex<Instant>>,
+    reading: Arc<Mutex<Option<Reading>>>,
+}
+
+type Reading = Box<dyn FnOnce() -> Instant + Send>;
 
 impl OneTask {
+    pub fn new() -> Self {
+        Self {
+            task: Arc::default(),
+            clock: Arc::new(Mutex::new(Instant::now())),
+            reading: Arc::default(),
+        }
+    }
+
+    pub fn advance(&self, time: Duration) {
+        *self.clock.lock().unwrap() += time;
+    }
+
+    /// Runs `reading` in place of the next reading of the clock. It stands for what other threads do
+    /// before and after that moment, and returns the time that was read.
+    pub fn replace_next_reading(&self, reading: impl FnOnce() -> Instant + Send + 'static) {
+        *self.reading.lock().unwrap() = Some(Box::new(reading));
+    }
+
     /// Polls the task, if it has not completed.
     pub fn poll(&self, waker: &Waker) {
-        let Some(mut task) = self.0.lock().unwrap().take() else {
+        let Some(mut task) = self.task.lock().unwrap().take() else {
             return;
         };
         if task
@@ -204,20 +228,20 @@ impl OneTask {
             .poll(&mut Context::from_waker(waker))
             .is_pending()
         {
-            *self.0.lock().unwrap() = Some(task);
+            *self.task.lock().unwrap() = Some(task);
         }
     }
 
     /// Drops the task, as a runtime does that shuts down.
     pub fn stop(&self) {
-        let task = self.0.lock().unwrap().take();
+        let task = self.task.lock().unwrap().take();
         drop(task);
     }
 }
 
 impl Runtime for OneTask {
     fn spawn(&self, task: BoxFuture<'static, ()>) {
-        let before = self.0.lock().unwrap().replace(task);
+        let before = self.task.lock().unwrap().replace(task);
         assert!(before.is_none(), "the pipeline has one task");
     }
 
@@ -226,7 +250,11 @@ impl Runtime for OneTask {
     }
 
     fn now(&self) -> Instant {
-        Instant::now()
+        let reading = self.reading.lock().unwrap().take();
+        match reading {
+            Some(reading) => reading(),
+            None => *self.clock.lock().unwrap(),
+        }
     }
 }
 

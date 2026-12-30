@@ -129,7 +129,7 @@ pub struct BufferState {
     ///
     /// They wait before they read the next record, so potok does not know whether there is one. A
     /// wait that began before the first call of [`watch`](crate::Pipeline::watch) counts from that
-    /// call.
+    /// call. The value can be slightly too short, but never too long.
     pub blocked: Option<Duration>,
     /// The key of the last record that the steps after the buffer have finished with, in its `Debug`
     /// form. `None` if there is no such record yet, or if the stream has no keys.

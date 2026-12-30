@@ -25,6 +25,10 @@ pub struct Unkeyed;
 /// or [`Unkeyed`].
 ///
 /// This is implemented for every suitable type. There is no need to implement it by hand.
+///
+/// [`Watch::steps`](crate::Watch::steps) clones the last key of each buffer while the buffer is
+/// locked. So the `Clone` of a key must not use the pipeline or its watcher, because it would wait
+/// for ever, and it should be cheap, because the buffer waits for it.
 pub trait Key: Clone + Send + Sync + 'static {
     /// The key as text for an error message, or `None` for a stream without keys.
     fn describe(&self) -> Option<String>;

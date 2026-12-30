@@ -29,7 +29,8 @@ let mut comfort = temperature
     .join_as_of(humidity)                               // the humidity at that moment
     .map(|(t, h)| comfort_index(t.celsius, h.percent))
     .window(Duration::from_secs(60))                    // one-minute windows
-    .map(|values| average(&values));
+    .records(1_000)                                     // of at most 1000 records
+    .map(|window| average(&window.value));
 
 while let Some(value) = comfort.try_next().await? {
     println!("comfort over the last minute: {value:.1}");
@@ -68,7 +69,7 @@ let orders = incoming
 
 ```rust
 let balances = payments
-    .group_by(|p| p.account)
+    .group_by(|p| p.account, 10_000)
     .accumulate(0, |total, p| *total += p.amount);
 ```
 
@@ -105,7 +106,7 @@ updates on a timer.
 **It fits into async Rust.** Inputs and outputs are regular
 [`futures::Stream`](https://docs.rs/futures/latest/futures/stream/trait.Stream.html)s, so potok works
 with the libraries you already use. The core does not depend on a particular runtime. An adapter for
-Tokio is planned.
+Tokio comes as an optional feature.
 
 **Time comes from the data.** Windows and joins use the time in the records, not the time at which they
 happened to arrive. This is what makes a replay give the same result.
@@ -125,11 +126,11 @@ full each buffer is and which step the others are waiting for.
 ## Roadmap
 
 - [x] Specification
-- [ ] **Core:** transform operators, `graph`, buffers and `combine_latest`
-- [ ] **Time:** keyed streams, merging and joining by time, windows
-- [ ] **Async and sharing:** `map_async`, custom streams, several readers of one stream
-- [ ] **The full set:** the remaining operators and ways to combine streams
-- [ ] **State:** saving and restoring
+- [x] **Core:** transform operators, `graph`, buffers, custom streams, keyed streams, `merge` and `union`
+- [ ] **Foundation:** watching a pipeline, handling errors, saving and restoring
+- [ ] **Time:** joining by time, sorting, windows
+- [ ] **Async and live:** `map_async`, joining stored and live data, limits for live inputs
+- [ ] **The full set:** several readers of one stream, separate state for each key, and the remaining operators
 - [ ] **First release** on crates.io, with a guide and runnable examples
 
 Python bindings may follow if there is a need for them.

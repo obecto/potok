@@ -5,7 +5,7 @@ examples are as useful as code.
 
 ## Share an idea or a problem
 
-Open an [issue](https://github.com/todorkolev/potok/issues) if:
+Open an [issue](https://github.com/obecto/potok/issues) if:
 
 - you have a pipeline that is hard to write today
 - an operator you rely on is missing from the [specification](docs/spec.md)

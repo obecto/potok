@@ -138,7 +138,7 @@ Python bindings may follow if there is a need for them.
 
 - The [specification](docs/spec.md) explains every operator and the reasons behind the design.
 - [CONTRIBUTING.md](CONTRIBUTING.md) describes how to suggest a change.
-- Is there a pipeline you find hard to write today? [Tell us about it](https://github.com/todorkolev/potok/issues).
+- Is there a pipeline you find hard to write today? [Tell us about it](https://github.com/obecto/potok/issues).
 
 ## License
 

@@ -31,7 +31,7 @@ let mut comfort = temperature
     .window(Duration::from_secs(60))                    // one-minute windows
     .map(|values| average(&values));
 
-while let Some(value) = comfort.next().await {
+while let Some(value) = comfort.try_next().await? {
     println!("comfort over the last minute: {value:.1}");
 }
 ```
@@ -93,12 +93,13 @@ result is a stream like any other:
 
 ```rust
 let alerts = stream(|out| async move {
-    while let Some(reading) = readings.next().await {
-        let limit = limit_for(reading.room).await;
+    while let Some(reading) = readings.try_next().await? {
+        let limit = limit_for(reading.room).await?;
         if reading.celsius > limit {
             out.send(Alert::new(reading, limit)).await;
         }
     }
+    Ok(())
 });
 ```
 

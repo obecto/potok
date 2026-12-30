@@ -5,10 +5,10 @@ Thank you for taking a look. potok is at the design stage, so comments on the
 
 ## Discuss the design
 
-Open an [issue](https://github.com/obecto/potok/issues) if:
+Open an [issue](https://github.com/todorkolev/potok/issues) if:
 
 - something in the specification is unclear, or would not work for your case
-- you have an answer to one of the [open questions](docs/spec.md#10-open-questions)
+- you see a problem with one of the [design decisions](docs/spec.md#10-design-decisions)
 - an operator you rely on is missing
 
 A short example of your inputs and the output you expect helps more than a long description.

@@ -90,7 +90,7 @@ and backpressure is the main reason potok exists.
 - [x] First version of the specification
 - [ ] Bounded buffers, the monitor and the core operators: `map`, `filter`, `accumulate`, `flatten`,
       `union`, `combine_latest`, `sink`
-- [ ] Merge by event time
+- [ ] Merge by event time, with completeness signals and sorting
 - [ ] `map_async`, windows, sharing one stream between several readers
 - [ ] The other ways to merge and combine
 - [ ] Saving and restoring state
@@ -101,9 +101,9 @@ Python bindings may follow if there is a need for them.
 ## Get involved
 
 Comments on the design are very welcome. Good places to start are the
-[open questions](docs/spec.md#10-open-questions) and [CONTRIBUTING.md](CONTRIBUTING.md). If you have
+[design decisions](docs/spec.md#10-design-decisions) and [CONTRIBUTING.md](CONTRIBUTING.md). If you have
 a pipeline that is hard to build with today's tools,
-[tell us about it](https://github.com/obecto/potok/issues).
+[tell us about it](https://github.com/todorkolev/potok/issues).
 
 ## License
 

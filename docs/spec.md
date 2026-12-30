@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 1 · 30 December 2026**
+**Draft 2 · 30 December 2026**
 
 This document describes how potok should behave. Nothing here is implemented yet. Names and signatures
 in the examples are working ones.
@@ -14,7 +14,7 @@ in the examples are working ones.
 7. [Stored data and live inputs](#7-stored-data-and-live-inputs)
 8. [State](#8-state)
 9. [Acceptance checks](#9-acceptance-checks)
-10. [Open questions](#10-open-questions)
+10. [Design decisions](#10-design-decisions)
 
 ## 1. Scope
 
@@ -36,6 +36,11 @@ The first version is for Rust only.
 - **No mixed values.** When a stream is split and the branches meet again inside such a group, the
   result never combines the new value of one branch with the old value of another for the same record.
 
+- **No fixed async runtime.** The core uses only the `futures` interfaces. Work that must go on while
+  the reader is busy (filling buffers, running steps in parallel, watching how long an input waits) runs
+  as separate tasks. potok starts them through a small `Runtime` trait with two abilities: start a task
+  and sleep. An adapter for Tokio comes as an optional feature.
+
 A stream can also be written as an async generator that reads several inputs. Inside it can merge
 them, do asynchronous work or run a small graph of operators.
 
@@ -49,6 +54,20 @@ them, do asynchronous work or run a small graph of operators.
 | Window | By number of records and by time |
 | Share | One stream, several readers |
 | Finish | `sink` |
+
+Linear pipelines are written by chaining methods. For a graph with branches, `graph` gives a handle to
+the input. The handle has the same operators and can be used more than once:
+
+```rust
+let spread = quotes.graph(|q| {
+    let low = q.map(|x| x.low);
+    let high = q.map(|x| x.high);
+    low.combine_latest(high).map(|(l, h)| h - l)
+});
+```
+
+Everything inside `graph` is synchronous and runs as one step, so it needs no buffers and cannot give
+mixed values. To let readers run independently, use `share(n)`, which gives each of them a buffer.
 
 `accumulate` keeps a state and updates it with each record. `map_async(f, n)` runs up to `n` calls at
 the same time and keeps the order of its input.
@@ -93,13 +112,28 @@ ends the old inner stream. That is the author's choice and never depends on load
 
 ### Waiting for event time
 
-Merging and joining by event time have to wait until no earlier record can come. Two things prove that:
+An input for these operators names the time key of its records, for example `.keyed(|r| r.time)`.
+Merging and joining by event time have to wait until no earlier record can come. Three things prove that:
 
-- the next record of the input
-- a signal that **the input is complete up to a given time**
+- **The next record.** A record with key `t` shows that everything before `t` has arrived. More records
+  with key `t` may still follow.
+- **`CompleteTo(t)`.** A signal that no more records with a key up to and including `t` will come. It
+  travels in the stream together with the records, so it can never overtake them. Operators pass it on.
+- **The end of the input.**
 
 Without either of them, a quiet input holds the others back. potok then names the input it is waiting
 for ([section 6](#6-finding-the-bottleneck)).
+
+### Records that go back in time
+
+A keyed input must be ordered. A record with a key below the previous one, or at or below the last
+`CompleteTo`, ends the stream with an error that names the input and both keys. It is never dropped or
+passed on in the wrong place.
+
+An input that is slightly out of order goes through `sort_by_time(distance, capacity)` first. It holds
+records until a key that is `distance` later has arrived, then sends them on in order. A record that is
+later than that is an error, unless the program asks for such records in a separate output. If the
+capacity is reached first, that is an error too, because waiting would never free any room.
 
 ## 5. Backpressure
 
@@ -158,7 +192,15 @@ connection, the source reports an interruption, so the gap is visible.
 
 The state of every operator can be saved between two records and restored later. This includes open
 windows and records that wait inside an operator. After a restore, the output is the same as without the
-interruption.
+interruption, if each input continues right after the last record that was accepted. The saved state
+includes that position for every input.
+
+- **The program chooses the format.** potok hands over typed values that implement `serde`, as an optional
+  feature. It does not write files.
+- **Every step with state has a name and a version**, given by the author. A restore with a missing step,
+  an unknown step or another version is an error. potok never starts such a step from empty state on its
+  own.
+- **Changing the state is explicit.** The author can supply a function that converts an older version.
 
 ## 9. Acceptance checks
 
@@ -173,14 +215,20 @@ Every operator passes the checks that apply to it.
 | Split and join | No mixed values. A graph that cannot continue ends with an error instead of hanging. |
 | Save and restore | The output matches a run without an interruption. |
 | Inputs with different delays | Merging and joining by event time give the same result. |
+| A record that goes back in time | The error names the input and both keys. Nothing is dropped silently. |
+| State of another version | Restoring it fails, unless the author supplied a conversion. |
+| Another runtime | The core builds without Tokio and passes the same checks with a test runtime. |
 
-## 10. Open questions
+## 10. Design decisions
 
-1. **Records that go back in time.** Merging by event time needs ordered inputs. Should an earlier key
-   be an error, with sorting as a separate step? That is the current preference.
-2. **Completeness signal.** How should an input say that it is complete up to a given time?
-3. **Async runtime.** Can the core work with any runtime, or should it use Tokio?
-4. **Defining a graph.** Is chaining methods enough for graphs with branches, or is a builder needed?
-5. **State format.** Who serializes saved state, and how are changes between versions handled?
+| Question | Decision | Why |
+|---|---|---|
+| What happens to a record that goes back in time? | It is an error. Sorting is a separate step with a limit. | The rest of the pipeline can rely on the order, and no data disappears unnoticed. |
+| How does an input say that it is complete? | With `CompleteTo(t)` inside the stream. | It keeps its place among the records. A signal on a separate path could arrive too early. |
+| Which async runtime? | None in the core. A small trait, with an adapter for Tokio. | potok fits into existing programs, and tests can control time. |
+| How are branches written? | Chaining for lines, `graph` for branches, `share` for independent readers. | One set of operators, and it is clear where buffers are. |
+| Who stores state? | The program. potok checks names and versions. | Storage needs differ, and restoring the wrong state must not go unnoticed. |
 
-Have an opinion? [Open an issue](https://github.com/obecto/potok/issues).
+These decisions have not been tested in code yet. The first implementation must confirm two of them in
+particular: that the `graph` closure is convenient to write with Rust's ownership rules, and that separate
+tasks do not cost too much for very small steps. If either fails, the decision is revised here first.

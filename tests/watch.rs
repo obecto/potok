@@ -107,6 +107,11 @@ fn every_operator_is_listed_after_its_inputs() {
         operators(&sorted().on_late(drop)),
         ["pipeline", "sort_by_time"]
     );
+    let sorted = stream::iter([Event::Record(1_u32, 1)]).pipeline();
+    assert_eq!(
+        operators(&sorted.sort_events(1, 1)),
+        ["pipeline", "sort_events"]
+    );
 
     let events = || stream::iter([Event::Record(1, 1)]);
     assert_eq!(operators(&potok::from_events(events())), ["from_events"]);

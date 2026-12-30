@@ -393,7 +393,9 @@ keys stay in the order in which they came. A record that is late by exactly the 
 
 An input that is out of order but knows when a time is complete gives `Event`s as its records and uses
 `sort_events(distance, capacity)`. Their keys may be out of order. A `CompleteTo(t)` among them sends on
-everything held up to `t` and then goes on itself, so a quiet input does not hold anything back.
+everything held up to `t` and then goes on itself, so a quiet input does not hold anything back. A record at or
+below an earlier `CompleteTo` is late too, even if it is within the distance. `on_late` receives it like any other
+late record. Without `on_late` it is an error that names the record and the signal.
 
 ## 6. State
 

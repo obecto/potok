@@ -492,7 +492,8 @@ where
     /// - An error of the input.
     ///
     /// A `CompleteTo` before this step speaks about the old key and goes no further. So the last
-    /// records of an input that becomes quiet are held until the next one comes.
+    /// records of an input that becomes quiet are held until the next one comes. An input that knows
+    /// when a time is complete can use [`sort_events`](Self::sort_events).
     ///
     /// ```
     /// use futures::TryStreamExt;

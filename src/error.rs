@@ -36,7 +36,8 @@ pub enum ErrorKind {
     BackInTime,
     /// A record has a key that was already declared complete with `CompleteTo`.
     AlreadyComplete,
-    /// A record came later than [`sort_by_time`](crate::Pipeline::sort_by_time) allows.
+    /// A record came later than [`sort_by_time`](crate::Pipeline::sort_by_time) or
+    /// [`sort_events`](crate::Pipeline::sort_events) allows.
     TooLate,
     /// A step has to hold more records than its capacity. Waiting would never free any room.
     CapacityReached,

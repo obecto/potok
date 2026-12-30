@@ -128,6 +128,171 @@ proptest! {
     }
 }
 
+/// Records and signals, for example as in [`input`], with a signal now and then.
+fn events() -> impl Strategy<Value = Vec<Event<u8, usize>>> {
+    let signals = prop::collection::vec(prop::option::weighted(0.3, -9_i8..5), 20);
+    (input(), signals).prop_map(|(records, signals)| {
+        let mut events = Vec::new();
+        for ((time, number), signal) in records.into_iter().zip(signals) {
+            events.push(Event::Record(time, number));
+            let signal = signal.map(|distance| time.saturating_add_signed(distance));
+            events.extend(signal.map(Event::CompleteTo));
+        }
+        events
+    })
+}
+
+/// What should come out of `sort_events`, the late records and the end. After each event it looks at
+/// everything that has come so far.
+fn expected_events(
+    input: &[Event<u8, usize>],
+    distance: u8,
+    capacity: usize,
+    skip_late: bool,
+) -> (Vec<Event<u8, usize>>, Vec<usize>, End) {
+    let limit = |time: u8| u16::from(time) + u16::from(distance);
+    let mut held: Vec<Record> = Vec::new();
+    let (mut out, mut late, mut end) = (Vec::new(), Vec::new(), End::Open);
+    let (mut latest, mut complete) = (None, None);
+    for event in input {
+        match *event {
+            Event::CompleteTo(time) => complete = complete.max(Some(time)),
+            Event::Record(time, number) => {
+                let closed = Some(time) <= complete;
+                if closed || Some(limit(time)) < latest {
+                    if skip_late {
+                        late.push(number);
+                        continue;
+                    }
+                    let kind = if closed {
+                        ErrorKind::AlreadyComplete
+                    } else {
+                        ErrorKind::TooLate
+                    };
+                    end = End::Failed(kind, time.to_string());
+                    break;
+                }
+                latest = latest.max(Some(u16::from(time)));
+                held.push((time, number));
+            }
+        }
+        // Equal times keep their order.
+        held.sort_by_key(|record| record.0);
+        let due = |time| Some(time) <= complete || Some(limit(time)) <= latest;
+        let waiting = held.iter().filter(|record| !due(record.0)).count();
+        if waiting > capacity {
+            let Event::Record(time, number) = *event else {
+                unreachable!("a signal only makes room");
+            };
+            // The others that are due go out before the error.
+            held.retain(|record| record.1 != number);
+            end = End::Failed(ErrorKind::CapacityReached, time.to_string());
+            break;
+        }
+        let rest = held.split_off(held.len() - waiting);
+        out.extend(
+            held.drain(..)
+                .map(|(time, number)| Event::Record(time, number)),
+        );
+        held = rest;
+        if let Event::CompleteTo(_) = event {
+            out.push(*event);
+        }
+    }
+    out.extend(
+        held.into_iter()
+            .map(|(time, number)| Event::Record(time, number)),
+    );
+    (out, late, end)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    #[test]
+    fn a_signal_sends_on_what_is_held_up_to_its_time(
+        input in events(),
+        distance in 0_u8..12,
+        capacity in 1_usize..8,
+        skip_late: bool,
+    ) {
+        let expected = expected_events(&input, distance, capacity, skip_late);
+        let mut late = Vec::new();
+        let sorted = stream::iter(input).pipeline().sort_events(distance, capacity);
+        let sorted = if skip_late {
+            sorted.on_late(|number| late.push(number)).boxed()
+        } else {
+            sorted.boxed()
+        };
+        // The check of the order accepts the result, so a later step can rely on it.
+        let sorted = potok::try_from_events(sorted.into_events());
+        let mut seen: Vec<_> = TestRuntime::new(0).run(sorted.into_events().collect());
+        let failed = seen.last().is_some_and(Result::is_err);
+        let error = if failed { seen.pop() } else { None };
+        let end = error.map_or(End::Open, |error| end_of(error.unwrap_err()));
+        let seen: Vec<_> = seen.into_iter().map(Result::unwrap).collect();
+        prop_assert_eq!((seen, late, end), expected);
+    }
+}
+
+/// The input never ends, so only the signal can send the records on.
+#[test]
+fn a_quiet_input_holds_nothing_back_after_a_signal() {
+    use Event::{CompleteTo, Record};
+    let events = [
+        Record(5_u64, 'b'),
+        Record(3, 'a'),
+        Record(9, 'c'),
+        CompleteTo(5),
+    ];
+    let events = stream::iter(events).chain(stream::pending()).pipeline();
+    let mut seen = Vec::new();
+    let read = async {
+        let mut sorted = events.sort_events(100, 10).into_events();
+        while let Some(event) = sorted.next().await {
+            seen.push(event.unwrap());
+        }
+    };
+    assert!(TestRuntime::new(0).try_run(read).is_none());
+    assert_eq!(seen, [Record(3, 'a'), Record(5, 'b'), CompleteTo(5)]);
+}
+
+#[test]
+fn a_record_after_its_signal_is_late() {
+    use Event::{CompleteTo, Record};
+    // A distance of 3 is too short for these records as well. The broken promise says more.
+    for (time, distance) in [(5, 100), (4, 100), (5, 3), (4, 3)] {
+        let events = [Record(9_u64, 9), CompleteTo(5), Record(time, time)];
+        let events = || stream::iter(events).pipeline();
+        let (seen, error) = until_error(events().sort_events(distance, 10));
+        assert_eq!(seen, [9]);
+        assert_eq!(error.kind(), ErrorKind::AlreadyComplete);
+        assert_eq!(error.step().operator, "sort_events");
+        assert_eq!(error.key(), Some(time.to_string().as_str()));
+        assert_eq!(error.previous_key(), Some("5"));
+
+        let mut late = Vec::new();
+        let sorted = events().sort_events(distance, 10).on_late(|x| late.push(x));
+        let seen: Vec<u64> = TestRuntime::new(0).run(sorted.try_collect()).unwrap();
+        assert_eq!((seen, late), (vec![9], vec![time]));
+    }
+}
+
+/// A signal closes the times up to its own and no other. After it the distance counts as before.
+#[test]
+fn a_record_just_above_the_signal_is_accepted_within_the_distance() {
+    use Event::{CompleteTo, Record};
+    let events = || stream::iter([Record(9_u64, 9), CompleteTo(5), Record(6, 6)]).pipeline();
+    let sorted = events().sort_events(3, 10);
+    let seen: Vec<u64> = TestRuntime::new(0).run(sorted.try_collect()).unwrap();
+    assert_eq!(seen, [6, 9]);
+
+    let (seen, error) = until_error(events().sort_events(2, 10));
+    assert_eq!(seen, [9]);
+    assert_eq!(error.kind(), ErrorKind::TooLate);
+    assert_eq!((error.key(), error.previous_key()), (Some("6"), Some("9")));
+}
+
 /// The results and the error of a pipeline that fails.
 fn until_error(
     pipeline: Pipeline<impl potok::Source<Key = u64, Record = u64>>,
@@ -165,13 +330,18 @@ fn the_held_records_come_before_an_error() {
     );
 
     // The input itself fails. A step before it did so at a record whose old key means nothing here.
-    let failing = times(&[90, 80, 70]).keyed(|x| 1000 - x);
-    let failing = failing.try_map(|x| if x == 70 { Err("bad") } else { Ok(x) });
-    let sorted = failing.sort_by_time(|x| *x, 50, 10);
-    let merged = sorted.merge(times(&[85, 95]).keyed(|x| *x));
-    let (seen, error) = until_error(merged);
-    assert_eq!(seen, [80, 85, 90]);
-    assert_eq!(error.step().operator, "try_map");
+    let failing = || {
+        let failing = times(&[90, 80, 70]).keyed(|x| 1000 - x);
+        failing.try_map(|x| if x == 70 { Err("bad") } else { Ok(x) })
+    };
+    let other = || times(&[85, 95]).keyed(|x| *x);
+    let by_time = failing().sort_by_time(|x| *x, 50, 10).merge(other());
+    let events = failing().map(|x| Event::Record(x, x));
+    let events = events.sort_events(50, 10).merge(other());
+    for (seen, error) in [until_error(by_time), until_error(events)] {
+        assert_eq!(seen, [80, 85, 90]);
+        assert_eq!(error.step().operator, "try_map");
+    }
 }
 
 #[test]

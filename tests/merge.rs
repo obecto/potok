@@ -439,3 +439,28 @@ fn a_record_that_goes_back_in_time_names_its_input() {
         assert!(merged.try_next().await.unwrap().is_none());
     });
 }
+
+/// Only an input that failed before it sent anything may go ahead of a quiet one.
+#[test]
+fn an_error_at_the_very_start_does_not_wait() {
+    let quiet = || potok::from_events(stream::pending::<Event<u8, char>>());
+    let failed = || potok::try_from_events(stream::iter([Err::<Event<u8, char>, _>("offline")]));
+    assert_eq!(without_waiting(quiet().merge(failed())).len(), 1);
+    assert_eq!(without_waiting(failed().merge(quiet())).len(), 1);
+}
+
+/// Both inputs are complete to 5 and then fail. The right one fails at 4, but this is late: its
+/// place is after the signal, as for the left one, and then the left one goes first.
+#[test]
+fn a_late_error_stands_after_the_last_item() {
+    use Event::{CompleteTo, Record};
+    for delays in [(0, 0), (0, 9), (9, 0)] {
+        let rt = TestRuntime::new(0);
+        let left = [(0, Ok(CompleteTo(5))), (delays.0, Err("offline"))];
+        let right = [(0, CompleteTo(5)), (delays.1, Record(4, 'r'))];
+        let left = potok::try_from_events(delayed(&rt, left)).named("left");
+        let right = potok::from_events(delayed(&rt, right)).named("right");
+        let error = rt.run(left.merge(right).sink(drop)).unwrap_err();
+        assert_eq!(error.input(), Some("left"), "{delays:?}");
+    }
+}

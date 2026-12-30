@@ -36,15 +36,9 @@ while let Some(value) = comfort.try_next().await? {
 }
 ```
 
-```mermaid
-flowchart LR
-    T([temperature]) --> J[join_as_of]
-    H([humidity]) --> J
-    J --> M[map<br/>comfort index]
-    M --> W[window<br/>60 s]
-    W --> A[map<br/>average]
-    A --> O([your code])
-```
+<p align="center">
+  <img src="docs/images/pipeline.png" width="360" alt="The pipeline above, from top to bottom: temperature and humidity go into join_as_of, then map to the comfort index, a 60-second window, map to the average, and the result reaches your code.">
+</p>
 
 *Potok* (поток) is the word for "stream" in Bulgarian and several other Slavic languages.
 

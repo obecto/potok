@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="404" viewBox="0 0 360 404">
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#94a3b8"/></marker></defs>
+<rect x="1" y="1" width="358" height="402" rx="14" fill="#0f1b2e" stroke="#475569" stroke-width="1.5"/>
+<path d="M97 60C97 76 150 68 150 84" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#a)"/>
+<path d="M263 60C263 76 210 68 210 84" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#a)"/>
+<path d="M180 128V148" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#a)"/>
+<path d="M180 192V212" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#a)"/>
+<path d="M180 256V276" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#a)"/>
+<path d="M180 320V340" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#a)"/>
+<rect x="26" y="18" width="142" height="42" rx="21" fill="#1b2c47" stroke="#38bdf8" stroke-width="2"/>
+<text x="97" y="44.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">temperature</tspan></text>
+<rect x="192" y="18" width="142" height="42" rx="21" fill="#1b2c47" stroke="#34d399" stroke-width="2"/>
+<text x="263" y="44.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">humidity</tspan></text>
+<rect x="62" y="86" width="236" height="42" rx="9" fill="#1b2c47" stroke="#64748b" stroke-width="2"/>
+<text x="180" y="112.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">join_as_of</tspan></text>
+<rect x="62" y="150" width="236" height="42" rx="9" fill="#1b2c47" stroke="#64748b" stroke-width="2"/>
+<text x="180" y="176.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">map</tspan><tspan fill="#cbd5e1" dx="8">comfort index</tspan></text>
+<rect x="62" y="214" width="236" height="42" rx="9" fill="#1b2c47" stroke="#64748b" stroke-width="2"/>
+<text x="180" y="240.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">window</tspan><tspan fill="#cbd5e1" dx="8">60 s</tspan></text>
+<rect x="62" y="278" width="236" height="42" rx="9" fill="#1b2c47" stroke="#64748b" stroke-width="2"/>
+<text x="180" y="304.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">map</tspan><tspan fill="#cbd5e1" dx="8">average</tspan></text>
+<rect x="62" y="342" width="236" height="42" rx="21" fill="#1b2c47" stroke="#fbbf24" stroke-width="2"/>
+<text x="180" y="368.5" font-family="'Noto Sans',ui-sans-serif,system-ui,sans-serif" text-anchor="middle" font-size="16"><tspan font-weight="700" fill="#f8fafc">your code</tspan></text>
+</svg>

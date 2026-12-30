@@ -110,10 +110,8 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         U: Send + 'static,
         E: Into<BoxError>,
     {
-        let step = Step::here("try_map");
-        self.step(step, move |value| {
-            let result = value.map(&mut f).transpose();
-            result.map_err(|error| Error::step_failed(step, error.into()))
+        self.step(Step::here("try_map"), move |value| {
+            value.map(&mut f).transpose().map_err(Into::into)
         })
         .marked()
     }
@@ -331,7 +329,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     fn step<U: Send + 'static>(
         self,
         step: Step,
-        mut f: impl FnMut(Option<T>) -> Result<Option<U>, Error> + Send + 'static,
+        mut f: impl FnMut(Option<T>) -> Result<Option<U>, BoxError> + Send + 'static,
     ) -> Handle<'g, U> {
         let input = self.slot;
         let mut program = self.graph.0.borrow_mut();
@@ -435,7 +433,7 @@ struct Node {
     on_error: Option<OnError>,
 }
 
-type Run = Box<dyn FnMut(&mut Slots) -> Result<(), Error> + Send>;
+type Run = Box<dyn FnMut(&mut Slots) -> Result<(), BoxError> + Send>;
 type OnError = Box<dyn FnMut(Error, &mut Slots) -> Result<(), Error> + Send>;
 
 /// The steps of a graph in the order in which they were added.
@@ -457,7 +455,7 @@ impl Program {
     fn add(
         &mut self,
         step: Step,
-        run: impl FnMut(&mut Slots) -> Result<(), Error> + Send + 'static,
+        run: impl FnMut(&mut Slots) -> Result<(), BoxError> + Send + 'static,
     ) {
         self.nodes.push(Node {
             step,
@@ -485,13 +483,15 @@ impl Program {
     {
         self.slots.put(0, record);
         for node in &mut self.nodes {
-            if let Err(error) = (node.run)(&mut self.slots) {
-                let error = error.at_key(key);
+            if let Err(cause) = (node.run)(&mut self.slots) {
                 match &mut node.on_error {
-                    Some(handle) => handle(error, &mut self.slots)
-                        // An error that `handle` made itself has no key yet.
-                        .map_err(|error| error.at_key(key))?,
-                    None => return Err(error),
+                    Some(handle) => {
+                        let error = Error::caused_by(node.step, cause).at_key(key);
+                        handle(error, &mut self.slots)
+                            // An error that `handle` made itself has no key yet.
+                            .map_err(|error| error.at_key(key))?;
+                    }
+                    None => return Err(Error::step_failed(node.step, cause).at_key(key)),
                 }
             }
         }

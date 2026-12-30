@@ -78,15 +78,18 @@ impl Error {
         }))
     }
 
+    /// An error of this step, whatever the cause is.
+    pub(crate) fn caused_by(step: Step, source: BoxError) -> Self {
+        let mut error = Self::new(ErrorKind::StepFailed, step);
+        error.0.source = Some(source);
+        error
+    }
+
     /// An error that already comes from potok stays as it is, so it still names the first step.
     pub(crate) fn step_failed(step: Step, source: BoxError) -> Self {
         match source.downcast::<Self>() {
             Ok(error) => *error,
-            Err(source) => {
-                let mut error = Self::new(ErrorKind::StepFailed, step);
-                error.0.source = Some(source);
-                error
-            }
+            Err(source) => Self::caused_by(step, source),
         }
     }
 

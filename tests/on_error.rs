@@ -129,6 +129,84 @@ fn the_handler_sees_the_step_the_key_and_the_cause() {
     }
 }
 
+/// An error of another pipeline, for its record with the key 90.
+fn foreign() -> Error {
+    let (_, error) = read(stream::iter([100, 90]).keyed(|x| *x));
+    let error = error.unwrap();
+    assert_eq!(error.key(), Some("90"));
+    error
+}
+
+/// Three records. The second one brings along the error of another pipeline.
+fn with_foreign() -> Pipeline<impl potok::Source<Key = i32, Record = Shared>> {
+    stream::iter([(1, Ok(1)), (2, Err(foreign())), (3, Ok(3))])
+        .keyed(|r| r.0)
+        .map(|r| Arc::new(Mutex::new(Some(r.1))))
+}
+
+/// A graph needs records that can be cloned, and an error cannot.
+type Shared = Arc<Mutex<Option<Result<i32, Error>>>>;
+
+fn open(record: Shared) -> Result<i32, Error> {
+    record.lock().unwrap().take().unwrap()
+}
+
+/// The same step as a pipeline and in a graph.
+fn foreign_in_both_forms(
+    handler: fn(Error) -> Result<Option<i32>, BoxError>,
+) -> [(Vec<i32>, Option<Error>); 2] {
+    [
+        read(with_foreign().try_map(open).on_error(handler)),
+        read(with_foreign().graph(|r| r.try_map(open).on_error(handler))),
+    ]
+}
+
+#[test]
+fn an_error_of_another_pipeline_has_the_key_of_the_record_at_hand() {
+    let skip = |error: Error| match error.key() {
+        Some("2") => Ok(None),
+        _ => Err(error.into()),
+    };
+    for (results, error) in foreign_in_both_forms(skip) {
+        assert_eq!(results, [1, 3]);
+        assert!(error.is_none());
+    }
+
+    let replace = |error: Error| Ok(Some(error.key().unwrap().parse::<i32>()? * 10));
+    for (results, error) in foreign_in_both_forms(replace) {
+        assert_eq!(results, [1, 20, 3]);
+        assert!(error.is_none());
+    }
+}
+
+#[test]
+fn an_error_of_another_pipeline_is_the_cause_of_the_one_that_ends_the_stream() {
+    for (results, error) in foreign_in_both_forms(|error| Err(error.into())) {
+        assert_eq!(results, [1]);
+        let error = error.unwrap();
+        assert_eq!(error.kind(), ErrorKind::StepFailed);
+        assert_eq!(error.step().operator, "try_map");
+        assert_eq!(error.key(), Some("2"));
+        let cause = error.source().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(cause.kind(), ErrorKind::BackInTime);
+        assert_eq!(cause.step().operator, "keyed");
+        assert_eq!(cause.key(), Some("90"));
+    }
+}
+
+#[test]
+fn without_a_handler_an_error_of_another_pipeline_stays_as_it_is() {
+    let chain = read(with_foreign().try_map(open));
+    let graph = read(with_foreign().graph(|r| r.try_map(open)));
+    for (results, error) in [chain, graph] {
+        assert_eq!(results, [1]);
+        let error = error.unwrap();
+        assert_eq!(error.kind(), ErrorKind::BackInTime);
+        assert_eq!(error.step().operator, "keyed");
+        assert_eq!(error.key(), Some("90"));
+    }
+}
+
 #[test]
 fn errors_of_other_steps_are_not_handled() {
     let ignore = |_: Error| Ok(None);

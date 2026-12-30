@@ -1073,6 +1073,10 @@ where
     /// can put it into its error. The cause is the [`source`](std::error::Error::source) of the
     /// error.
     ///
+    /// `g` always gets an error of this step. When the function returns an [`Error`] of another
+    /// pipeline, that one is the cause, while without `on_error` it goes to the reader unchanged and
+    /// still names its own step and key.
+    ///
     /// It has to come directly after the step:
     ///
     /// ```compile_fail,E0599
@@ -1092,7 +1096,7 @@ where
             let f = move |key: &K, value| match f(value) {
                 Ok(value) => Ok(Some(value)),
                 Err(error) => {
-                    let error = Error::step_failed(step, error.into()).at_key(key);
+                    let error = Error::caused_by(step, error.into()).at_key(key);
                     g(error).map_err(|error| Error::step_failed(step, error))
                 }
             };

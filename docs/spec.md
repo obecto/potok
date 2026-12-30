@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 14 · 30 December 2026**
+**Draft 15 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -184,7 +184,11 @@ let totals = payments
   record.
 - **A window includes its start but not its end.** A record exactly on the border belongs to the later one.
   Windows start at multiples of the length, or of the step with `every`, counted from the zero of the time
-  type. For `SystemTime` that is the Unix epoch.
+  type. For `SystemTime` that is the Unix epoch. The step cannot be longer than the length, because records
+  between two windows would then disappear. Building such a pipeline panics.
+- **A window comes out with the first record at or after its end**, or with a `CompleteTo` for its end or later. A
+  signal for an earlier time is not enough, because potok does not know whether another time lies between.
+  A session comes out in the same way.
 - **A period without records gives no window**, unless the program asks for it with `with_empty()`. Its value is
   then an empty list, or the start value of `accumulate`. These windows begin after the first record and come
   one by one, each when its time is complete. A gap of any length therefore takes no memory, but a wrong time
@@ -488,6 +492,8 @@ the pauses of `retry`. It never decides which records come out or what they cont
 - **`retry` repeats an async call** with a limit and a pause that the program chooses.
 - **When an input ends**, operators send what they still hold, such as the last window, and then end too.
   The last window is marked if it is not complete.
+- **When an error ends the stream**, unfinished windows, sessions and chunks are not sent, because they would look
+  like results. `sort_by_time` still sends the records it holds, because each of them is whole.
 - **When a stream is dropped**, the tasks that potok started for it stop.
 
 ## 9. Acceptance checks

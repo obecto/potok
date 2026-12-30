@@ -1,206 +1,285 @@
 # potok specification
 
-**Draft 2 · 30 December 2026**
+**Draft 3 · 30 December 2026**
 
-This document describes how potok should behave. Nothing here is implemented yet. Names and signatures
-in the examples are working ones.
+potok is a Rust library for describing and running pipelines over asynchronous streams. This document
+says what it offers and how it behaves. Names and signatures are working ones until the first release.
 
-1. [Scope](#1-scope)
-2. [Execution](#2-execution)
+1. [Overview](#1-overview)
+2. [Streams and pipelines](#2-streams-and-pipelines)
 3. [Operators](#3-operators)
 4. [Combining streams](#4-combining-streams)
-5. [Backpressure](#5-backpressure)
-6. [Finding the bottleneck](#6-finding-the-bottleneck)
-7. [Stored data and live inputs](#7-stored-data-and-live-inputs)
-8. [State](#8-state)
+5. [Time](#5-time)
+6. [State](#6-state)
+7. [Flow control](#7-flow-control)
+8. [Errors and endings](#8-errors-and-endings)
 9. [Acceptance checks](#9-acceptance-checks)
 10. [Design decisions](#10-design-decisions)
 
-## 1. Scope
+## 1. Overview
 
-potok is a general-purpose Rust library for combining asynchronous streams in memory. It provides
-operators, bounded buffers, backpressure and a view of where a pipeline is slow.
+A **stream** is a series of records that arrive over time. A **pipeline** takes one or more streams,
+applies operators to them and produces a new stream. That stream can be read by a program or used as
+the input of another pipeline.
 
-It does not store data, schedule work across machines or connect to specific systems. Any
-`futures::Stream` can be an input.
+potok is built on these ideas:
 
-The first version is for Rust only.
+- **Small parts that combine.** Each operator does one thing. The result of any operator is a stream, so
+  operators can be put together freely.
+- **The same pipeline for live and stored data.** Results depend on the records and their times, not on
+  how fast they arrive.
+- **Ordinary async Rust.** Inputs and outputs are `futures::Stream`s. Anything that is missing can be
+  written as an async function that reads and sends records.
+- **Predictable resources.** Memory is bounded, and a slow step slows its source down.
 
-## 2. Execution
+potok works in memory, inside one program. It does not store data, schedule work across machines or
+connect to specific systems. The first version is for Rust only.
 
-- **Data drives the work.** A new record wakes the pipeline and moves forward through it. There is no
-  polling interval and no separate request for each record.
-- **The outside is standard.** A potok stream implements `futures::Stream`, and so do its inputs.
-- **Synchronous steps run as one.** Between two buffers, a record passes through all synchronous steps
-  before the next one starts. There are no hidden buffers between them.
-- **No mixed values.** When a stream is split and the branches meet again inside such a group, the
-  result never combines the new value of one branch with the old value of another for the same record.
+## 2. Streams and pipelines
 
-- **No fixed async runtime.** The core uses only the `futures` interfaces. Work that must go on while
-  the reader is busy (filling buffers, running steps in parallel, watching how long an input waits) runs
-  as separate tasks. potok starts them through a small `Runtime` trait with two abilities: start a task
-  and sleep. An adapter for Tokio comes as an optional feature.
+### Writing a pipeline
 
-A stream can also be written as an async generator that reads several inputs. Inside it can merge
-them, do asynchronous work or run a small graph of operators.
-
-## 3. Operators
-
-| Group | Operators |
-|---|---|
-| Transform | `map`, `filter`, `flatten`, `accumulate`, `map_async` |
-| Buffer | `buffer(n)` |
-| Combine | See [section 4](#4-combining-streams) |
-| Window | By number of records and by time |
-| Share | One stream, several readers |
-| Finish | `sink` |
-
-Linear pipelines are written by chaining methods. For a graph with branches, `graph` gives a handle to
-the input. The handle has the same operators and can be used more than once:
+Simple pipelines are written by chaining methods:
 
 ```rust
-let spread = quotes.graph(|q| {
-    let low = q.map(|x| x.low);
-    let high = q.map(|x| x.high);
-    low.combine_latest(high).map(|(l, h)| h - l)
+let warm = readings
+    .map(|r| r.celsius)
+    .filter(|c| *c > 25.0);
+```
+
+For branches, `graph` gives a handle to the input. The handle has the synchronous operators and can be
+used more than once:
+
+```rust
+let range = readings.graph(|r| {
+    let low = r.map(|x| x.min);
+    let high = r.map(|x| x.max);
+    low.combine_latest(high).map(|(low, high)| high - low)
 });
 ```
 
-Everything inside `graph` is synchronous and runs as one step, so it needs no buffers and cannot give
-mixed values. To let readers run independently, use `share(n)`, which gives each of them a buffer.
+A stream can also be written as an async function that reads any number of inputs. Inside, it can
+combine them, call other services or run a graph. This is the general form, and it is always available:
 
-`accumulate` keeps a state and updates it with each record. `map_async(f, n)` runs up to `n` calls at
-the same time and keeps the order of its input.
+```rust
+let alerts = stream(|out| async move {
+    while let Some(reading) = readings.next().await {
+        let limit = limit_for(reading.room).await;
+        if reading.celsius > limit {
+            out.send(Alert::new(reading, limit)).await;
+        }
+    }
+});
+```
 
-**Time never comes from the computer's clock.** Windows and other timed operators use the time in the
-data, or a time that the program supplies. The same input gives the same output, live or replayed. The
-only exception is the limit on how long a live input may wait ([section 7](#7-stored-data-and-live-inputs)),
-which measures real waiting.
+### Running a pipeline
+
+- **Data drives the work.** A new record wakes the pipeline and moves forward through it. Nothing checks
+  for updates on a timer.
+- **A pipeline starts when it is read** and stops when it is dropped.
+- **Neighboring synchronous steps run as one.** A record passes through all of them before the next one
+  starts.
+- **Branches of a graph stay together.** When they meet again, the result never combines the new value of
+  one branch with the old value of another for the same record.
+
+### Runtime
+
+The core uses only the `futures` interfaces and does not depend on a particular async runtime. Work that
+must go on while the reader is busy, such as filling a buffer or running steps in parallel, runs as
+separate tasks. potok starts them through a small `Runtime` trait with two abilities: start a task and
+sleep. An adapter for Tokio comes as an optional feature.
+
+## 3. Operators
+
+Operators marked with ● form the core and come first.
+
+### Transform
+
+| Operator | What it does |
+|---|---|
+| `map` ● | Changes each record. |
+| `filter` ● | Keeps the records that match. |
+| `filter_map` | Changes and filters in one step. |
+| `flatten` ● | Turns records that hold several items into separate records. |
+| `accumulate` ● | Keeps a state, updates it with each record and sends the new value. |
+| `map_async(f, n)` | Runs an async function, up to `n` at a time. The output keeps the input order. |
+
+### Select
+
+| Operator | What it does |
+|---|---|
+| `take`, `skip` | The first records, or all after them. |
+| `take_while`, `skip_while` | The same, by condition. |
+| `take_until` | Records until another stream sends something. |
+| `changes` | Leaves out a record that is equal to the previous one. |
+| `unique(n)` | Leaves out a record that is among the last `n` different ones. |
+
+### Group and summarize
+
+| Operator | What it does |
+|---|---|
+| `chunks(n)` | Groups of `n` records. |
+| `sliding(n)` | The last `n` records, each time a new one comes. |
+| `window(length)` | Groups by equal periods of time. |
+| `window(length).every(step)` | Periods that overlap. |
+| `session(gap)` | A group ends when nothing has come for `gap`. |
+| `group_by(key)` | The operators after it keep separate state for each key. |
+
+With `group_by`, the program sets how many keys may be active or when an idle key ends, so state does not
+grow without a limit.
+
+### Pace
+
+| Operator | What it does |
+|---|---|
+| `delay(d)` | Moves records later in time. |
+| `debounce(d)` | A record goes on once nothing newer has come for `d`. |
+| `throttle(d)` | At most one record per period. |
+| `sample(d)` | The latest record at the end of each period. |
+
+These also use the time in the data. The last three leave records out because that is what they are for.
+
+### Connect
+
+| Operator | What it does |
+|---|---|
+| `buffer(n)` ● | Room for `n` records between two steps. |
+| `share(n)` | Several independent readers of one stream, each with a buffer of `n`. |
+| `sink` ● | Runs the pipeline and gives each result to a function. |
 
 ## 4. Combining streams
 
-All of the following are supported. **If the author does not choose, streams are merged by event time.**
-
 ### Merge
 
-Every record of every input comes out once.
+Records of the same type from several streams become one stream. Every record comes out once.
 
-| Way | Order of the output |
+| Operator | Order of the output |
 |---|---|
-| By event time *(default)* | By the time key of the records. Equal keys follow the order in which the inputs are listed. |
-| By arrival | As records come in. The order can differ between runs. |
-| By priority | Whatever is ready on the input with the higher priority goes first. |
-| In turns | One record from each input that has one ready. |
-| One after another | All of the first input, then the second. |
+| `merge` | By the time of the records. For equal times, by the order in which the inputs are listed. |
+| `union` ● | By arrival. The order can differ between runs. |
+| `merge_by_priority` | Whatever is ready on the input with the higher priority goes first. |
+| `merge_in_turns` | One record from each input that has one ready. |
+| `concat` | All of the first input, then the second. |
+
+`merge` is the recommended default, because its result can be repeated.
 
 ### Combine
 
-Several inputs make one result.
+Records from several streams become one result.
 
-| Way | Result |
+| Operator | Result |
 |---|---|
 | `zip` | First with first, second with second. |
-| `combine_latest` | The latest value of every input, each time one of the chosen inputs (`emit_on`) has a new one. |
+| `combine_latest` ● | The latest value of every input, each time one of the chosen inputs (`emit_on`) has a new one. |
 | `with_latest_from` | Each record of the main input with the latest of the others. Main records that come before the others have a value are skipped. |
 | `zip_latest` | The same, but those early main records wait instead of being skipped. |
-| Join as of a moment | Each record with the latest one of the other input up to the same event time. |
-| Join within a window | The pairs whose event times are within a given distance. |
-| Switch | The records of the current inner stream, until a new inner stream arrives. |
+| `join_as_of` | Each record with the latest one of the other input up to the same time. |
+| `join_within(d)` | The pairs whose times are at most `d` apart. |
+| `switch` | The records of the newest inner stream. When a new one arrives, the old one ends. |
 
-Some of these leave records out by definition: `with_latest_from` skips early records, and switching
-ends the old inner stream. That is the author's choice and never depends on load.
+`merge`, `join_as_of` and `join_within` work on the time of the records, so their result does not depend
+on which input is faster. The others respond to the order of arrival, except `zip` and `concat`, which
+depend only on the order inside each input.
 
-### Waiting for event time
+## 5. Time
 
-An input for these operators names the time key of its records, for example `.keyed(|r| r.time)`.
-Merging and joining by event time have to wait until no earlier record can come. Three things prove that:
+**potok never uses the computer's clock to decide a result.** The time comes from the records.
+
+### Keys
+
+`keyed` names the time of a record:
+
+```rust
+let readings = sensor.keyed(|r| r.time);
+```
+
+The key stays with the record through the following steps, so `map` changes only the value. A window has
+the time of its end as its key. Operators that need time accept only keyed streams.
+
+### When a time is complete
+
+A window can close, and a merge can go on, only when no earlier record can come. Three things prove that:
 
 - **The next record.** A record with key `t` shows that everything before `t` has arrived. More records
   with key `t` may still follow.
 - **`CompleteTo(t)`.** A signal that no more records with a key up to and including `t` will come. It
-  travels in the stream together with the records, so it can never overtake them. Operators pass it on.
+  travels in the stream together with the records, so it cannot overtake them. Operators pass it on.
 - **The end of the input.**
 
-Without either of them, a quiet input holds the others back. potok then names the input it is waiting
-for ([section 6](#6-finding-the-bottleneck)).
+A quiet input holds back the operators that depend on it. An input that can be quiet for long should
+therefore send `CompleteTo` now and then.
 
-### Records that go back in time
+### Order
 
 A keyed input must be ordered. A record with a key below the previous one, or at or below the last
-`CompleteTo`, ends the stream with an error that names the input and both keys. It is never dropped or
-passed on in the wrong place.
+`CompleteTo`, is an error that names the input and both keys.
 
 An input that is slightly out of order goes through `sort_by_time(distance, capacity)` first. It holds
 records until a key that is `distance` later has arrived, then sends them on in order. A record that is
 later than that is an error, unless the program asks for such records in a separate output. If the
 capacity is reached first, that is an error too, because waiting would never free any room.
 
-## 5. Backpressure
+## 6. State
 
-These rules hold for every connection:
+The state of a pipeline can be saved between two records and restored later, for example after a restart.
+It includes open windows, records that wait inside an operator and the position in every input. If each
+input continues right after its saved position, the output is the same as without the interruption.
 
-1. Every buffer is in memory and has a capacity. There are no unbounded buffers, including inside
-   operators such as `zip`.
+- **The program chooses the format and the place.** potok hands over typed values that implement
+  `serde`, as an optional feature. It does not write files.
+- **Every step with state has a name and a version**, given by the author. A restore with a missing step,
+  an unknown step or another version is an error.
+- **Changing the state is explicit.** The author can supply a function that converts an older version.
+
+## 7. Flow control
+
+Steps, inputs and readers work at different speeds. These rules keep a pipeline stable.
+
+### Backpressure
+
+1. Every buffer has a capacity, including those inside operators such as `zip`.
 2. When a buffer is full, sending waits. The wait reaches back to the source.
 3. No record is dropped because of load.
 4. When a stream is shared, the slowest reader sets the pace.
 5. When a stream crosses a process or a network, the reader grants room for a number of records in
    advance. The sender does not wait for a reply to each one.
 
-**Split and join.** If branches with their own buffers meet again, one branch can fill up while the
-join waits for the other, and neither can continue. potok must detect this and report it as an error
-that names the branches. It must never hang silently.
+If branches with their own buffers meet again, one can fill up while the join waits for the other. potok
+detects a pipeline that can no longer continue and ends it with an error that names the branches.
 
-## 6. Finding the bottleneck
+### Watching a pipeline
 
-At any moment the program can read the state of every buffer: the name of the step, the capacity, the
-number of waiting records, how long sending has been blocked and the key of the last processed record.
+At any moment a program can read the capacity and fill level of every buffer, how long sending has been
+blocked and the key of the last processed record. potok also names what the others are waiting for:
 
-potok also names the cause:
+- **a slow step**: the one that reads from the last full buffer on the way to the output
+- **a slow reader**, if the output itself is full
+- **a quiet input** that a merge or a join needs
 
-- **A slow step.** It is the one that reads from the last full buffer on the way to the output.
-- **A slow reader.** If the output itself is full, the program that reads it is the slow part.
-- **A quiet input.** A merge or a join is waiting for data, and potok names the input.
+The program can ask for notices when a buffer reaches a chosen level, when it is full and when there is
+room again. They travel on a separate path and do not wait behind the data.
 
-With several branches, every such place is reported.
+### Live inputs
 
-| When | What the program gets |
-|---|---|
-| A buffer reaches a level that the program chose | A warning with the step and the fill level. The stream goes on. |
-| A buffer is full | A notice that sending has stopped, with the cause. |
-| There is room again | A notice that sending goes on, with the length of the wait. |
-| A live input waits longer than allowed | A `BackpressureError` with the cause, the length of the wait, the state of the buffers and the last processed key. |
+Reading stored data more slowly is harmless. A live source, however, does not slow down. For such an
+input the program says how long it may wait. When that limit is passed, reading stops with a
+`BackpressureError` that says where the pipeline is held up. This limit measures real waiting, so it is
+the one place where the computer's clock is used.
 
-Notices and errors travel on a separate path. They never wait behind the data in the full buffers.
+Records that were already accepted stay available. The program decides whether to finish them, do less
+work, reconnect or stop. If the other side closes the connection, the source reports an interruption, so
+the gap is visible.
 
-## 7. Stored data and live inputs
+## 8. Errors and endings
 
-**Stored data.** A full buffer is normal. The source is read more slowly, and nothing is reported as
-an error.
-
-**Live inputs.** The outside world does not slow down. The program must say how long a live input may
-wait. There is no hidden default.
-
-When the limit is passed, potok returns a `BackpressureError` and stops reading the input. Records that
-were already accepted stay available, so the program can finish them or close the stream. The program
-decides whether to do less work, add resources, reconnect or stop.
-
-While an input waits, data collects in the network buffers of the system. If the other side closes the
-connection, the source reports an interruption, so the gap is visible.
-
-## 8. State
-
-The state of every operator can be saved between two records and restored later. This includes open
-windows and records that wait inside an operator. After a restore, the output is the same as without the
-interruption, if each input continues right after the last record that was accepted. The saved state
-includes that position for every input.
-
-- **The program chooses the format.** potok hands over typed values that implement `serde`, as an optional
-  feature. It does not write files.
-- **Every step with state has a name and a version**, given by the author. A restore with a missing step,
-  an unknown step or another version is an error. potok never starts such a step from empty state on its
-  own.
-- **Changing the state is explicit.** The author can supply a function that converts an older version.
+- **An error ends the stream by default.** The results before it are delivered first. The error names the
+  step and, for keyed streams, the record's key. `BackpressureError` is the exception: it is reported at
+  once.
+- **Handling is explicit.** `on_error` lets the program replace the record, skip it or stop. `retry`
+  repeats an async call with a limit and a pause that the program chooses.
+- **When an input ends**, operators send what they still hold, such as the last window, and then end too.
+  The last window is marked if it is not complete.
+- **When a stream is dropped**, the tasks that potok started for it stop.
 
 ## 9. Acceptance checks
 
@@ -208,26 +287,32 @@ Every operator passes the checks that apply to it.
 
 | Check | What it proves |
 |---|---|
-| Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All records arrive in order. |
-| One step slowed down on purpose | That step is named, also in a graph with branches. When the reader is slow, the reader is named. |
-| A quiet input in a merge | The missing input is named, not a slow step. |
-| A live input over its limit | `BackpressureError` arrives while the buffers are still full. Accepted records stay available. |
-| Split and join | No mixed values. A graph that cannot continue ends with an error instead of hanging. |
-| Save and restore | The output matches a run without an interruption. |
-| Inputs with different delays | Merging and joining by event time give the same result. |
-| A record that goes back in time | The error names the input and both keys. Nothing is dropped silently. |
+| Example from the documentation | It compiles, runs and gives the result that is shown. |
+| Live and replay | The same records with different delays give the same result for every operator that works by time. |
+| Branches in a graph | No mixed values. |
+| Save and restore | The output matches a run without an interruption, wherever it is stopped. |
 | State of another version | Restoring it fails, unless the author supplied a conversion. |
+| A record that goes back in time | The error names the input and both keys. |
+| A failing step | Earlier results arrive, and the error names the step. |
+| Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |
+| Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All arrive in order. |
+| One slow step or quiet input | It is the one that is named, also in a graph with branches. |
+| A live input over its limit | `BackpressureError` arrives while the buffers are still full. Accepted records stay available. |
+| A pipeline that cannot continue | It ends with an error instead of hanging. |
 | Another runtime | The core builds without Tokio and passes the same checks with a test runtime. |
 
 ## 10. Design decisions
 
 | Question | Decision | Why |
 |---|---|---|
-| What happens to a record that goes back in time? | It is an error. Sorting is a separate step with a limit. | The rest of the pipeline can rely on the order, and no data disappears unnoticed. |
-| How does an input say that it is complete? | With `CompleteTo(t)` inside the stream. | It keeps its place among the records. A signal on a separate path could arrive too early. |
+| Which stream interface? | `futures::Stream`. | It is what async Rust libraries already use. |
+| How are branches written? | Chaining for lines, `graph` for branches, `share` for independent readers. | One set of operators, and it is clear which parts run together. |
 | Which async runtime? | None in the core. A small trait, with an adapter for Tokio. | potok fits into existing programs, and tests can control time. |
-| How are branches written? | Chaining for lines, `graph` for branches, `share` for independent readers. | One set of operators, and it is clear where buffers are. |
+| Which order does `merge` use? | The time of the records. `union` merges by arrival. | The result can be repeated. |
+| How does an input say that a time is complete? | With `CompleteTo(t)` inside the stream. | It keeps its place among the records. |
+| What happens to a record that goes back in time? | It is an error. Sorting is a separate step with a limit. | Other operators can rely on the order, and no data disappears unnoticed. |
 | Who stores state? | The program. potok checks names and versions. | Storage needs differ, and restoring the wrong state must not go unnoticed. |
+| What happens when a buffer is full? | The sender waits. | Memory stays bounded and data is kept. |
 
 These decisions have not been tested in code yet. The first implementation must confirm two of them in
 particular: that the `graph` closure is convenient to write with Rust's ownership rules, and that separate

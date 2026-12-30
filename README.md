@@ -1,109 +1,149 @@
-# potok
+<p align="center">
+  <img src="docs/images/banner.svg" alt="potok: composable reactive streams for Rust" width="100%">
+</p>
 
-**Reactive streams for Rust that slow down instead of losing data, and tell you which step is slow.**
-
-*Potok* (поток) means "stream" in Bulgarian and several other Slavic languages.
+**potok is a Rust library for working with data that keeps arriving.** You describe how streams are
+transformed, combined and summarized, and potok runs that description as the data comes in.
 
 > [!NOTE]
-> **potok is at the design stage. There is no code or crate to install yet.**
-> The [specification](docs/spec.md) is open for comments, and this is the best time to shape it.
-> The code on this page shows the planned API and will change.
+> potok is being designed and built. There is no release yet, and the code on this page shows the
+> planned API. The [specification](docs/spec.md) describes it in full.
 
-## Why
+## What is it for?
 
-Combining live streams is easy until one step falls behind. Then many tools either let a queue grow
-until memory runs out, or drop records. And it is hard to see which step caused it.
+Many programs have to make sense of several things that happen at the same time: sensor readings,
+messages, user actions, answers from other services. Each arrives at its own pace. The useful result
+often depends on more than one of them, and on what came before.
 
-potok is built around three promises:
-
-- **No record is lost because of load.** Every buffer has a limit. When it is full, the step before it
-  waits, all the way back to the source.
-- **You can see the bottleneck.** potok names the step that is slow, or the input that has gone quiet.
-- **Replays give the same result.** By default, inputs are merged by the time of the event, not by the
-  moment it happened to arrive.
-
-## What it will look like
+Written by hand, this turns into tasks, channels, locks and timers. With potok it is a pipeline that
+reads from top to bottom:
 
 ```rust
-let readings = merge((indoor, outdoor))   // two async streams, ordered by event time
-    .map(parse)
-    .buffer(1000)                         // absorbs bursts
-    .map_async(enrich, 8)                 // up to 8 at a time
-    .buffer(100)
-    .accumulate(update_average);
+use potok::prelude::*;
+
+// Two independent async streams. Each record knows when it was measured.
+let temperature = temperature_sensor().keyed(|r| r.time);
+let humidity = humidity_sensor().keyed(|r| r.time);
+
+let mut comfort = temperature
+    .join_as_of(humidity)                               // the humidity at that moment
+    .map(|(t, h)| comfort_index(t.celsius, h.percent))
+    .window(Duration::from_secs(60))                    // one-minute windows
+    .map(|values| average(&values));
+
+while let Some(value) = comfort.next().await {
+    println!("comfort over the last minute: {value:.1}");
+}
 ```
-
-New data wakes the pipeline up and flows forward through it. There is no polling interval and no
-request for each record. On the outside, a potok stream is a regular
-[`futures::Stream`](https://docs.rs/futures/latest/futures/stream/trait.Stream.html), so it works with
-the async code you already have.
-
-## Finding the slow step
-
-When one step is slow, every buffer before it fills up. The step to look at is the one that reads from
-the **last** full buffer:
 
 ```mermaid
 flowchart LR
-    S[source<br/>waiting] --> A["buffer<br/>1000 / 1000"]
-    A --> B[parse<br/>waiting]
-    B --> C["buffer<br/>100 / 100"]
-    C --> D[enrich<br/>SLOW]
-    D --> E["buffer<br/>3 / 100"]
-    E --> F[your code]
+    T([temperature]) --> J[join_as_of]
+    H([humidity]) --> J
+    J --> M[map<br/>comfort index]
+    M --> W[window<br/>60 s]
+    W --> A[map<br/>average]
+    A --> O([your code])
 ```
 
-potok works this out for you and reports it while the pipeline is running:
+*Potok* (поток) is the word for "stream" in Bulgarian and several other Slavic languages.
 
-| When | What your program gets |
-|---|---|
-| At any time | The fill level and capacity of every buffer |
-| A buffer reaches the level you chose | A warning. The stream goes on. |
-| A buffer is full | A notice that sending has stopped, and which step is slow |
-| There is room again | A notice of how long the wait was |
-| A live input waits longer than you allow | A `BackpressureError` with all of the above |
-
-potok slows down and reports. Your program decides what to do about it.
-
-## Ways to combine streams
+## What you can do with it
 
 | | |
 |---|---|
-| **Merge**: every record comes out once | by event time *(default)*, by arrival, by priority, in turns, one after another |
-| **Combine**: several inputs make one result | `zip`, `combine_latest`, `with_latest_from`, `zip_latest`, join as of a moment, join within a time window, switch to the newest stream |
+| **Transform** | Change, filter, flatten and accumulate records, one at a time |
+| **Combine** | Merge streams, pair them up, or join them by time |
+| **Summarize** | Windows by count, by time or by activity, and separate state for each key |
+| **Branch** | Split a stream, process the parts differently and bring them together again |
+| **Call other services** | Run async work for many records at once and keep their order |
+| **Replay** | Run the same pipeline over stored data and get the same result as live |
+| **Continue** | Save the state of a pipeline and carry on from the same place |
 
-The [specification](docs/spec.md#4-combining-streams) describes each of them.
+## A few examples
+
+**Look something up for every record**, up to eight at a time, with the results in the original order:
+
+```rust
+let orders = incoming
+    .map_async(|order| find_customer(order), 8)
+    .filter(|order| order.customer.is_active);
+```
+
+**Keep separate state for each key**, here a running total for each account:
+
+```rust
+let balances = payments
+    .group_by(|p| p.account)
+    .accumulate(0, |total, p| *total += p.amount);
+```
+
+**Use the same input twice.** Both branches see each record together, so they always match:
+
+```rust
+let range = readings.graph(|r| {
+    let low = r.map(|x| x.min);
+    let high = r.map(|x| x.max);
+    low.combine_latest(high).map(|(low, high)| high - low)
+});
+```
+
+**Write your own stream** when ready-made operators are not enough. It is ordinary async Rust, and the
+result is a stream like any other:
+
+```rust
+let alerts = stream(|out| async move {
+    while let Some(reading) = readings.next().await {
+        let limit = limit_for(reading.room).await;
+        if reading.celsius > limit {
+            out.send(Alert::new(reading, limit)).await;
+        }
+    }
+});
+```
+
+## How it works
+
+**It is reactive.** New data wakes the pipeline up and moves forward through it. Nothing checks for
+updates on a timer.
+
+**It fits into async Rust.** Inputs and outputs are regular
+[`futures::Stream`](https://docs.rs/futures/latest/futures/stream/trait.Stream.html)s, so potok works
+with the libraries you already use. The core does not depend on a particular runtime. An adapter for
+Tokio is planned.
+
+**Time comes from the data.** Windows and joins use the time in the records, not the time at which they
+happened to arrive. This is what makes a replay give the same result.
+
+**It handles different speeds.** Buffers have a limit you choose. If a step cannot keep up, the steps
+before it wait, so memory stays bounded and no data is lost because of load. potok can also show how
+full each buffer is and which step the others are waiting for.
 
 ## Where the ideas come from
 
-- [Streamz](https://streamz.readthedocs.io/) (Python): the operator names and the way small graphs are written.
+- [Streamz](https://streamz.readthedocs.io/) for Python: small, readable graphs and the names of many operators.
+- [ReactiveX](https://reactivex.io/): a rich, shared vocabulary for combining streams.
 - [TPL Dataflow](https://learn.microsoft.com/dotnet/standard/parallel-programming/dataflow-task-parallel-library)
-  (.NET): steps with bounded buffers, where sending waits for room.
-- [`futures`](https://docs.rs/futures) (Rust): the stream interface that potok builds on.
-
-If you want the ReactiveX model in Rust, look at [rxRust](https://github.com/rxRust/rxRust). As of
-December 2026 it [lists backpressure operators as not implemented yet](https://github.com/rxRust/rxRust/blob/master/missing_features.md),
-and backpressure is the main reason potok exists.
+  for .NET: steps with bounded buffers.
+- [`futures`](https://docs.rs/futures) for Rust: the stream interface that potok builds on.
 
 ## Roadmap
 
-- [x] First version of the specification
-- [ ] Bounded buffers, the monitor and the core operators: `map`, `filter`, `accumulate`, `flatten`,
-      `union`, `combine_latest`, `sink`
-- [ ] Merge by event time, with completeness signals and sorting
-- [ ] `map_async`, windows, sharing one stream between several readers
-- [ ] The other ways to merge and combine
-- [ ] Saving and restoring state
-- [ ] First release on crates.io
+- [x] Specification
+- [ ] **Core:** transform operators, `graph`, buffers and `combine_latest`
+- [ ] **Time:** keyed streams, merging and joining by time, windows
+- [ ] **Async and sharing:** `map_async`, custom streams, several readers of one stream
+- [ ] **The full set:** the remaining operators and ways to combine streams
+- [ ] **State:** saving and restoring
+- [ ] **First release** on crates.io, with a guide and runnable examples
 
 Python bindings may follow if there is a need for them.
 
-## Get involved
+## Learn more and take part
 
-Comments on the design are very welcome. Good places to start are the
-[design decisions](docs/spec.md#10-design-decisions) and [CONTRIBUTING.md](CONTRIBUTING.md). If you have
-a pipeline that is hard to build with today's tools,
-[tell us about it](https://github.com/todorkolev/potok/issues).
+- The [specification](docs/spec.md) explains every operator and the reasons behind the design.
+- [CONTRIBUTING.md](CONTRIBUTING.md) describes how to suggest a change.
+- Is there a pipeline you find hard to write today? [Tell us about it](https://github.com/todorkolev/potok/issues).
 
 ## License
 

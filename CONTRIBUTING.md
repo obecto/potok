@@ -1,15 +1,15 @@
 # Contributing to potok
 
-Thank you for taking a look. potok is at the design stage, so comments on the
-[specification](docs/spec.md) are the most useful contribution right now.
+Thank you for taking a look. potok is still being designed and built, so ideas, questions and real
+examples are as useful as code.
 
-## Discuss the design
+## Share an idea or a problem
 
 Open an [issue](https://github.com/todorkolev/potok/issues) if:
 
-- something in the specification is unclear, or would not work for your case
-- you see a problem with one of the [design decisions](docs/spec.md#10-design-decisions)
-- an operator you rely on is missing
+- you have a pipeline that is hard to write today
+- an operator you rely on is missing from the [specification](docs/spec.md)
+- something is unclear, or would not work for your case
 
 A short example of your inputs and the output you expect helps more than a long description.
 
@@ -20,11 +20,13 @@ A short example of your inputs and the output you expect helps more than a long 
 - Keep each pull request to one change. If it changes behavior, update the specification in the same
   pull request.
 
-## Rules that every operator follows
+## Adding an operator
 
-1. No buffer without a limit.
-2. No record dropped because of load.
-3. Time comes from the data or from the program, never from the computer's clock.
-4. It passes all the checks in [section 9](docs/spec.md#9-acceptance-checks) that apply to it.
+A new operator should do one thing and work well with the others. It needs:
+
+- a short description and an example that runs
+- tests for the [acceptance checks](docs/spec.md#9-acceptance-checks) that apply to it
+- a limit on everything it keeps in memory
+- the time from the records, if it depends on time
 
 By contributing, you agree that your work is available under the [MIT license](LICENSE).

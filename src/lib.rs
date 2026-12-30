@@ -39,10 +39,13 @@ mod error;
 mod event;
 mod function;
 mod graph;
+mod join;
 mod list;
 mod merge;
 mod pipeline;
 mod runtime;
+mod sort;
+mod time;
 mod turn;
 mod watch;
 
@@ -55,6 +58,8 @@ pub use pipeline::{Boxed, Input, IntoPipeline, Pipeline, TryMap, from_events, tr
 pub use runtime::Runtime;
 #[cfg(feature = "tokio")]
 pub use runtime::TokioRuntime;
+pub use sort::Sorted;
+pub use time::Time;
 pub use watch::{BufferState, Source, Watch, WatchedStep};
 
 /// The names that most programs need.

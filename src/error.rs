@@ -36,6 +36,10 @@ pub enum ErrorKind {
     BackInTime,
     /// A record has a key that was already declared complete with `CompleteTo`.
     AlreadyComplete,
+    /// A record came later than [`sort_by_time`](crate::Pipeline::sort_by_time) allows.
+    TooLate,
+    /// A step has to hold more records than its capacity. Waiting would never free any room.
+    CapacityReached,
     /// A task that potok started stopped before its input ended: a function in it panicked, or
     /// the runtime was shut down.
     TaskStopped,
@@ -65,7 +69,7 @@ impl fmt::Display for Step {
 }
 
 impl Error {
-    fn new(kind: ErrorKind, step: Step) -> Self {
+    pub(crate) fn new(kind: ErrorKind, step: Step) -> Self {
         Self(Box::new(Inner {
             kind,
             step,
@@ -220,6 +224,18 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "{step}: a record with key {key} came after CompleteTo({previous})"
+                )
+            }
+            ErrorKind::TooLate => {
+                write!(
+                    f,
+                    "{step}: a record with key {key} came too late, after one with key {previous}"
+                )
+            }
+            ErrorKind::CapacityReached => {
+                write!(
+                    f,
+                    "{step}: the capacity is reached and there is no room for the record with key {key}"
                 )
             }
             ErrorKind::TaskStopped => {

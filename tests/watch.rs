@@ -89,6 +89,25 @@ fn every_operator_is_listed_after_its_inputs() {
         ["pipeline", "keyed", "pipeline", "keyed", "merge"]
     );
 
+    assert_eq!(
+        operators(&keyed().map(|x| x).join_as_of(keyed())),
+        [
+            "pipeline",
+            "keyed",
+            "map",
+            "pipeline",
+            "keyed",
+            "join_as_of"
+        ]
+    );
+
+    let sorted = || one().sort_by_time(|x: &i32| *x, 1, 1);
+    assert_eq!(operators(&sorted()), ["pipeline", "sort_by_time"]);
+    assert_eq!(
+        operators(&sorted().on_late(drop)),
+        ["pipeline", "sort_by_time"]
+    );
+
     let events = || stream::iter([Event::Record(1, 1)]);
     assert_eq!(operators(&potok::from_events(events())), ["from_events"]);
     let events = events().map(Ok::<_, potok::Error>);

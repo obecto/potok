@@ -10,8 +10,11 @@ use crate::combine::{CombineLatest, Union, WithLatestFrom};
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::graph::{Graph, Handle};
+use crate::join::JoinAsOf;
 use crate::merge::Merge;
 use crate::runtime::Runtime;
+use crate::sort::Sorted;
+use crate::time::Time;
 use crate::turn::{LIMIT, Turn, give_way};
 use crate::watch::{Source, Steps, Watch};
 
@@ -141,6 +144,15 @@ impl<S> Pipeline<S> {
 
     pub(crate) fn into_fused(self) -> Fused<S> {
         self.events
+    }
+
+    /// Changes the last step. A pipeline that has already ended has no step left, and stays at its
+    /// end.
+    pub(crate) fn replace<R>(self, change: impl FnOnce(S) -> R) -> Pipeline<R> {
+        Pipeline {
+            events: Fused(self.events.0.map(change)),
+            turn: self.turn,
+        }
     }
 }
 
@@ -466,6 +478,53 @@ where
         ))
     }
 
+    /// Names the time of each record, for an input that is slightly out of order, and sorts by it.
+    ///
+    /// It is used in place of [`keyed`](Self::keyed). A record is held until one has come whose key
+    /// is later by `distance`, or until the input ends. Records with equal keys stay in the order in
+    /// which they came.
+    ///
+    /// These end the stream with an error, after all records that are still held:
+    ///
+    /// - A record that is late by more than `distance`, compared with the latest key so far, unless
+    ///   [`on_late`](Pipeline::on_late) receives it.
+    /// - A record that would have to be held when `capacity` others already are.
+    /// - An error of the input.
+    ///
+    /// A `CompleteTo` before this step speaks about the old key and goes no further. So the last
+    /// records of an input that becomes quiet are held until the next one comes.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = [(1, 20), (4, 23), (2, 21), (6, 25), (3, 22)];
+    /// let readings = futures::stream::iter(readings).pipeline();
+    /// let sorted = readings.sort_by_time(|(minute, _): &(u64, i32)| *minute, 3, 100);
+    /// let celsius = sorted.map(|(_, celsius)| celsius);
+    /// assert_eq!(celsius.try_collect::<Vec<_>>().await?, [20, 21, 22, 23, 25]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the capacity is 0.
+    #[track_caller]
+    pub fn sort_by_time<K2: Time>(
+        self,
+        key: impl FnMut(&T) -> K2,
+        distance: K2::Distance,
+        capacity: usize,
+    ) -> Pipeline<Sorted<impl Source<Key = K2, Record = T>, K2, T>> {
+        assert!(capacity > 0, "sorting needs room for at least one record");
+        let records = Records(self);
+        let step = Step::here("sort_by_time");
+        let source = Fused::new(Keyed { records, key });
+        Pipeline::new(Sorted::new(source, distance, capacity, step))
+    }
+
     /// Gives the stream a name, which appears in the errors that come from it.
     ///
     /// An error keeps the first name it gets, so the name closest to the source wins.
@@ -756,6 +815,67 @@ where
         R: Source<Key = K, Record = T>,
     {
         Pipeline::new(Merge::new(self.events, other.events, Step::here("merge")))
+    }
+
+    /// Each record of this stream with the latest value that the other one has up to the same time.
+    ///
+    /// The result does not depend on which input is faster. If several values of the other stream
+    /// have the same time, the last one counts. So a record waits until the other stream is
+    /// complete up to its time: until a later record, [`Event::CompleteTo`] or the end. A quiet
+    /// input should send this signal now and then, see [`from_events`].
+    ///
+    /// Records of this stream that come before the first value of the other one are skipped. When
+    /// the other stream ends, its last value stays in use. The result has the keys and the signals
+    /// of this stream and ends with it.
+    ///
+    /// Only the records of this stream wait for the other one. An error of the other stream comes
+    /// out when a record needs a value from that time or later. So if this stream is quiet, the
+    /// error comes with its next record. If the other stream ends without a value, the result ends
+    /// at the next record of this one whose time was not already complete there.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// // The minute, and the degrees or the percent.
+    /// let celsius = futures::stream::iter([(1, 20), (4, 21), (9, 23)]).keyed(|r| r.0);
+    /// let humidity = futures::stream::iter([(2, 40), (4, 45), (7, 50)]).keyed(|r| r.0);
+    /// let both = celsius.map(|r| r.1).join_as_of(humidity.map(|r| r.1));
+    /// assert_eq!(both.try_collect::<Vec<_>>().await?, [(21, 45), (23, 50)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// To use only values from before the time of the record, give the other stream a key that is
+    /// later by the smallest step of its time type:
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let celsius = futures::stream::iter([(4, 21), (5, 22)]).keyed(|r| r.0);
+    /// let humidity = futures::stream::iter([(3, 40), (4, 45)]).keyed(|r| r.0 + 1);
+    /// let both = celsius.map(|r| r.1).join_as_of(humidity.map(|r| r.1));
+    /// assert_eq!(both.try_collect::<Vec<_>>().await?, [(21, 40), (22, 45)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn join_as_of<R, U>(
+        self,
+        other: Pipeline<R>,
+    ) -> Pipeline<impl Source<Key = K, Record = (T, U)>>
+    where
+        R: Source<Key = K, Record = U>,
+        U: Clone,
+    {
+        Pipeline::new(JoinAsOf::new(
+            self.events,
+            other.events,
+            Step::here("join_as_of"),
+        ))
     }
 }
 
@@ -1089,9 +1209,7 @@ where
         self,
         mut g: impl FnMut(Error) -> Result<Option<U>, BoxError>,
     ) -> Pipeline<impl Source<Key = K, Record = U>> {
-        let Self { events, turn } = self;
-        // A pipeline that has already ended has no step left, and stays at its end.
-        let step = events.0.map(|failing| {
+        self.replace(|failing| {
             let (step, mut f) = (failing.step, failing.f);
             let f = move |key: &K, value| match f(value) {
                 Ok(value) => Ok(Some(value)),
@@ -1106,11 +1224,7 @@ where
                 turn: Turn::default(),
                 step,
             }
-        });
-        Pipeline {
-            events: Fused(step),
-            turn,
-        }
+        })
     }
 }
 

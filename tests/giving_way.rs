@@ -136,6 +136,40 @@ fn a_source_that_sends_only_signals() {
     });
 }
 
+/// The busy input gives no result here: its records are skipped, or replace one another.
+#[test]
+fn a_join_with_a_busy_input() {
+    within_limit(|| {
+        let one = |time: usize| stream::iter([time]).chain(stream::pending()).keyed(|x| *x);
+        let (source, taken) = endless(|x| x);
+        let skipped = source.keyed(|x| *x).join_as_of(one(usize::MAX));
+        gives_way("join_as_of, main", skipped, &taken);
+
+        let (source, taken) = endless(|x| x);
+        let replaced = one(usize::MAX).join_as_of(source.keyed(|x| *x));
+        gives_way("join_as_of, other", replaced, &taken);
+
+        let (source, taken) = endless(|_| Event::<usize, usize>::CompleteTo(7));
+        let signals = one(usize::MAX).join_as_of(potok::from_events(source));
+        gives_way("join_as_of, signals", signals, &taken);
+    });
+}
+
+#[test]
+fn sorting_without_a_result() {
+    within_limit(|| {
+        let (source, taken) = endless(|x| x);
+        let held = source
+            .pipeline()
+            .sort_by_time(|x| *x, usize::MAX, usize::MAX);
+        gives_way("sort_by_time, all held", held, &taken);
+
+        let (source, taken) = endless(|x| if x == 0 { 9_u64 } else { 0 });
+        let late = source.pipeline().sort_by_time(|x| *x, 1, 1).on_late(drop);
+        gives_way("sort_by_time, all late", late, &taken);
+    });
+}
+
 /// With results as well, because the task that fills the quiet input may need the thread.
 #[test]
 fn a_busy_input_beside_a_quiet_one() {
@@ -233,6 +267,11 @@ fn an_input_with_a_record_ready_never_looks_empty() {
         check("a list for `merge`", || {
             let keyed = |start| numbers().keyed(move |x| x + start);
             merge([keyed(0), keyed(5000)])
+        });
+        check("sort_by_time", || numbers().sort_by_time(|x| *x, 0, 1));
+        check("join_as_of", || {
+            let keyed = || numbers().keyed(|x| *x);
+            keyed().join_as_of(keyed()).map(|(x, _)| x)
         });
         check("with_latest_from", || {
             let one = stream::iter([0]).pipeline();

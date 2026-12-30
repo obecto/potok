@@ -263,6 +263,25 @@ fn functions_and_lists() -> Vec<Variant> {
                 Ok(())
             }))
         }),
+        variant("`try_map`", move |count| {
+            sum(source(count).try_map(|x| {
+                if x == u64::MAX {
+                    Err("too large")
+                } else {
+                    Ok(x)
+                }
+            }))
+        }),
+        variant("`try_map` with `on_error`, no record fails", move |count| {
+            let checked = source(count).try_map(|x| {
+                if x == u64::MAX {
+                    Err("too large")
+                } else {
+                    Ok(x)
+                }
+            });
+            sum(checked.on_error(|_| Ok(None)))
+        }),
         variant("no function, `boxed`", move |count| {
             sum(source(count).boxed())
         }),
@@ -272,6 +291,16 @@ fn functions_and_lists() -> Vec<Variant> {
         }),
         variant("`merge([a, b])`", |count| sum(merge(inputs::<2>(count)))),
         variant("`merge` of 8", |count| sum(merge(inputs::<8>(count)))),
+        variant("`sort_by_time`, records up to 7 late", |count| {
+            // 7, 6 .. 0, 15, 14 .. 8 and so on.
+            let records = (0..count).map(|x| black_box(x ^ 7));
+            sum(stream::iter(records).pipeline().sort_by_time(|x| *x, 7, 16))
+        }),
+        // Half of the records come from each input, so there is one result for two records.
+        variant("`a.join_as_of(b)`", |count| {
+            let [b, a] = inputs(count);
+            sum(a.join_as_of(b).map(|(a, b)| a ^ b))
+        }),
         variant("`a.union(b)`", |count| {
             let [a, b] = inputs(count);
             sum(a.union(b))

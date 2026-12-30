@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 5 · 30 December 2026**
+**Draft 6 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -91,9 +91,10 @@ The function may use `?` on any error. An error ends the stream, as described in
   cannot be mistaken for a normal end. The usual loop is `while let Some(x) = stream.try_next().await?`.
 - **Neighboring synchronous steps run as one.** A record passes through all of them before the next one
   starts.
-- **Every operator gives way.** After a limited amount of work it returns control to the runtime, even if its
-  input always has a record ready and nothing comes out. Other tasks can run, inputs that are combined
-  by arrival get their turn, and a dropped pipeline can stop.
+- **A pipeline gives way.** After a limited amount of work it returns control to the runtime, even if its
+  input always has a record ready. This holds when nothing comes out, and also when every record comes out
+  and the program reads them in a loop of its own. Other tasks can run, inputs that are combined by
+  arrival get their turn, and a dropped pipeline can stop.
 - **Branches of a graph stay together.** When they meet again, the result never combines the new value of
   one branch with the old value of another for the same record.
 
@@ -203,6 +204,10 @@ depend only on the order inside each input.
 `combine_latest` and `with_latest_from` together cover every choice of inputs that lead to a result. For
 example, `a.combine_latest(b).with_latest_from(c)` gives a result for each new `a` or `b`, but not for `c`.
 
+When an input of these two ends, its latest value stays in use. If it ends without ever having sent a
+value, no result is possible any more. The combined stream then ends and stops its other input. Whatever
+that input would still have sent, including a signal or an error, is not read.
+
 ### Inside a graph
 
 `combine_latest` and `with_latest_from` also bring the branches of a graph together. All branches handle a
@@ -227,6 +232,9 @@ let readings = sensor.keyed(|r| r.time);
 
 The key stays with the record through the following steps, so `map` changes only the value. A window has
 the time of its end as its key. Operators that need time accept only keyed streams.
+
+Any type can be a key if it can be ordered, cloned and printed, and is `Send`, `Sync` and `'static`. An error
+carries the key of the record that failed, and errors must be able to move between threads and be shared.
 
 When streams are combined, the result has a key only if its order is the order of time:
 
@@ -322,6 +330,10 @@ the gap is visible.
 - **In a `merge`, an error has its place in time.** The records of the other inputs that come before it are
   delivered first, so the result can be repeated. If another input is quiet, this can take a while. A
   program that watches the pipeline ([section 7](#watching-a-pipeline)) is told about the failure at once.
+- **An input that fails before its first record or signal** may have no key to give its error a place. The
+  `merge` then reports the error at once, without waiting for the other inputs. If several inputs fail in
+  this way, the error that arrives first is reported. This is the only result of a `merge` that can depend
+  on speed, and no record has been delivered before it.
 - **Handling is explicit.** `on_error` lets the program replace the record, skip it or stop. `retry`
   repeats an async call with a limit and a pause that the program chooses.
 - **When an input ends**, operators send what they still hold, such as the last window, and then end too.
@@ -341,7 +353,7 @@ Every operator passes the checks that apply to it.
 | State of another version | Restoring it fails, unless the author supplied a conversion. |
 | A record that goes back in time | The error names the input and both keys. |
 | A failing step | Earlier results arrive, and the error names the step. |
-| An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out. |
+| An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |
 | Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All arrive in order. |
 | One slow step or quiet input | It is the one that is named, also in a graph with branches. |

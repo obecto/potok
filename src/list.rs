@@ -114,6 +114,9 @@ where
 /// [`Error::input_index`](crate::Error::input_index). Inputs that are built differently become one
 /// type with [`boxed`](Pipeline::boxed).
 ///
+/// An input can be moved in memory after each turn. If its steps keep much state inside themselves,
+/// such as a large array, `boxed` can make this cheaper, because then only a pointer moves.
+///
 /// ```
 /// use futures::TryStreamExt;
 /// use potok::prelude::*;

@@ -3,6 +3,7 @@
 mod support;
 
 use std::num::ParseIntError;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -221,6 +222,18 @@ fn a_record_that_found_no_room_is_dropped() {
     });
     let all: Vec<_> = TestRuntime::new(0).run(numbers.try_collect()).unwrap();
     assert_eq!(all, [1, 3]);
+}
+
+#[test]
+fn a_panic_reaches_the_reader() {
+    let mut numbers = function(async |out| {
+        out.send(1).await;
+        panic!("broken sensor");
+    });
+    let first = poll(&mut numbers);
+    let panic = catch_unwind(AssertUnwindSafe(|| poll(&mut numbers).is_ready())).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"broken sensor"));
+    assert!(matches!(first, Poll::Ready(Some(Ok(1)))));
 }
 
 /// A function with a name, here for records that borrow.

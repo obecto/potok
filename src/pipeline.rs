@@ -100,6 +100,21 @@ where
 /// This is also the way back from [`Pipeline::into_events`]: an error of potok stays as it is, with
 /// the key of the record that failed. If you change the keys in between, use [`Pipeline::keyed`]
 /// for that.
+///
+/// ```
+/// use futures::TryStreamExt;
+/// use potok::prelude::*;
+///
+/// # futures::executor::block_on(async {
+/// let door = [Ok(Event::Record(3, "open")), Err("connection lost")];
+/// let mut door = potok::try_from_events(futures::stream::iter(door));
+/// assert_eq!(door.try_next().await?, Some("open"));
+/// let error = door.try_next().await.unwrap_err();
+/// let cause = std::error::Error::source(&error).unwrap();
+/// assert_eq!(cause.to_string(), "connection lost");
+/// # Ok::<(), potok::Error>(())
+/// # }).unwrap();
+/// ```
 #[track_caller]
 pub fn try_from_events<S, K, T, E>(
     events: S,
@@ -133,6 +148,18 @@ where
     K: Key,
 {
     /// Changes each record.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let celsius = futures::stream::iter([20, 25]).pipeline();
+    /// let fahrenheit = celsius.map(|c| c * 9 / 5 + 32);
+    /// assert_eq!(fahrenheit.try_collect::<Vec<_>>().await?, [68, 77]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn map<U>(
         self,
         mut f: impl FnMut(T) -> U,
@@ -175,6 +202,18 @@ where
     }
 
     /// Keeps the records that match.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let celsius = futures::stream::iter([19, 26, 22, 28]).pipeline();
+    /// let warm = celsius.filter(|c| *c > 25);
+    /// assert_eq!(warm.try_collect::<Vec<_>>().await?, [26, 28]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn filter(
         self,
         mut f: impl FnMut(&T) -> bool,
@@ -355,6 +394,20 @@ where
     ///
     /// The order can differ between runs, so the result has no keys. Use [`merge`](Self::merge)
     /// for a result that can be repeated, and [`union`](crate::union()) for a list of streams.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let front = futures::stream::iter(["front", "front"]).pipeline();
+    /// let back = futures::stream::iter(["back"]).pipeline();
+    /// let mut doors: Vec<_> = front.union(back).try_collect().await?;
+    /// doors.sort();
+    /// assert_eq!(doors, ["back", "front", "front"]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn union<R, K2>(
         self,
         other: Pipeline<R>,
@@ -373,6 +426,19 @@ where
     ///
     /// If the stream already has a key, the new one replaces it. A `CompleteTo` before this step
     /// speaks about the old key and goes no further.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = futures::stream::iter([(1, 20), (2, 21)]).pipeline();
+    /// let celsius = readings.keyed(|(minute, _)| *minute).map(|(_, celsius)| celsius);
+    /// let events: Vec<_> = celsius.into_events().try_collect().await?;
+    /// assert_eq!(events, [Event::Record(1, 20), Event::Record(2, 21)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     #[track_caller]
     pub fn keyed<K2: Ord + Key>(
         self,
@@ -443,6 +509,41 @@ where
     ///
     /// The steps before it run in a task of their own, so they can go on while the reader is busy.
     /// When the buffer is full they wait. A `CompleteTo` takes the room of one record.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use futures::TryStreamExt;
+    /// use futures::future::BoxFuture;
+    /// use potok::prelude::*;
+    ///
+    /// /// Runs each task on a thread of its own.
+    /// struct Threads;
+    ///
+    /// impl Runtime for Threads {
+    ///     fn spawn(&self, task: BoxFuture<'static, ()>) {
+    ///         std::thread::spawn(|| futures::executor::block_on(task));
+    ///     }
+    ///
+    ///     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+    ///         let (wake, sleep) = futures::channel::oneshot::channel();
+    ///         std::thread::spawn(move || {
+    ///             std::thread::sleep(duration);
+    ///             let _ = wake.send(());
+    ///         });
+    ///         Box::pin(async {
+    ///             let _ = sleep.await;
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// # futures::executor::block_on(async {
+    /// let numbers = futures::stream::iter(1..=4).pipeline();
+    /// let squares = numbers.map(|n| n * n).buffer_on(2, Threads);
+    /// assert_eq!(squares.try_collect::<Vec<_>>().await?, [1, 4, 9, 16]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     ///
     /// # Panics
     ///
@@ -528,6 +629,21 @@ where
     /// Reads the records together with their keys and the `CompleteTo` signals between them.
     ///
     /// [`try_from_events`] is the way back into a pipeline.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let door = futures::stream::iter([Event::Record(3, "open"), Event::CompleteTo(60)]);
+    /// let mut events = potok::from_events(door).into_events();
+    /// assert_eq!(events.try_next().await?, Some(Event::Record(3, "open")));
+    /// // Nothing else happened up to and including minute 60.
+    /// assert_eq!(events.try_next().await?, Some(Event::CompleteTo(60)));
+    /// assert_eq!(events.try_next().await?, None);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn into_events(self) -> impl Stream<Item = EventResult<K, T>> + Unpin {
         Events(self)
     }

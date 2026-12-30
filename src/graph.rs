@@ -55,6 +55,22 @@ impl<T> Copy for Handle<'_, T> {}
 
 impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// Changes each record.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let boxes = futures::stream::iter([(2, 3), (4, 5)]).pipeline();
+    /// let around = boxes.graph(|b| {
+    ///     let width = b.map(|(width, _)| width);
+    ///     let height = b.map(|(_, height)| height);
+    ///     width.combine_latest(height).map(|(width, height)| 2 * (width + height))
+    /// });
+    /// assert_eq!(around.try_collect::<Vec<_>>().await?, [10, 18]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn map<U>(self, mut f: impl FnMut(T) -> U + Send + 'static) -> Handle<'g, U>
     where
         U: Send + 'static,
@@ -63,6 +79,20 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     }
 
     /// Changes each record with a function that can fail. The first error ends the stream.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let lines = futures::stream::iter(["20", "broken"]).pipeline();
+    /// let mut celsius = lines.graph(|line| line.try_map(|line| line.parse::<i32>()));
+    /// assert_eq!(celsius.try_next().await?, Some(20));
+    /// let error = celsius.try_next().await.unwrap_err();
+    /// assert_eq!(error.step().operator, "try_map");
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     #[track_caller]
     pub fn try_map<U, E>(
         self,
@@ -80,11 +110,38 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     }
 
     /// Keeps the records that match.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let celsius = futures::stream::iter([19, 26, 22]).pipeline();
+    /// let warm = celsius.graph(|c| c.filter(|c| *c > 25));
+    /// assert_eq!(warm.try_collect::<Vec<_>>().await?, [26]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn filter(self, mut f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, T> {
         self.step(move |value| Ok(value.filter(&mut f)))
     }
 
     /// Keeps a state, updates it with each record and sends the new value.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let levels = futures::stream::iter([3, 1, 5, 4]).pipeline();
+    /// let below_the_highest = levels.graph(|level| {
+    ///     let highest = level.accumulate(0, |highest, level| *highest = level.max(*highest));
+    ///     highest.combine_latest(level).map(|(highest, level)| highest - level)
+    /// });
+    /// assert_eq!(below_the_highest.try_collect::<Vec<_>>().await?, [0, 2, 0, 1]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn accumulate<A>(
         self,
         mut state: A,
@@ -104,6 +161,18 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// Turns records that hold several items into separate records.
     ///
     /// Each item goes through all the following steps before the next one starts.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let packets = futures::stream::iter([vec![1, 2], vec![], vec![3]]).pipeline();
+    /// let numbers = packets.graph(|packet| packet.flatten().map(|n| n * 10));
+    /// assert_eq!(numbers.try_collect::<Vec<_>>().await?, [10, 20, 30]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub fn flatten(self) -> Handle<'g, T::Item>
     where
         T: IntoIterator<Item: Send + 'static, IntoIter: Send + 'static>,
@@ -142,6 +211,22 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// from an earlier record. The step remembers both values and makes a copy of them for each
     /// result.
     ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let levels = futures::stream::iter([1, 8, 3]).pipeline();
+    /// let with_last_high = levels.graph(|level| {
+    ///     let high = level.filter(|level| *level > 5);
+    ///     level.combine_latest(high)
+    /// });
+    /// // There is no high level yet at the first record.
+    /// assert_eq!(with_last_high.try_collect::<Vec<_>>().await?, [(8, 8), (3, 8)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
     /// # Panics
     ///
     /// When exactly one of the branches went through [`flatten`](Self::flatten), or both went
@@ -166,6 +251,21 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     ///
     /// A new value of the other branch alone gives no result. Records that come before its first
     /// value are skipped.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let levels = futures::stream::iter([1, 8, 3, 9]).pipeline();
+    /// let high = levels.graph(|level| {
+    ///     let count = level.accumulate(0, |count, _| *count += 1);
+    ///     level.filter(|level| *level > 5).with_latest_from(count)
+    /// });
+    /// assert_eq!(high.try_collect::<Vec<_>>().await?, [(8, 2), (9, 4)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
     ///
     /// # Panics
     ///

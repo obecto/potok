@@ -164,10 +164,11 @@ where
     /// ```
     #[track_caller]
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Pipeline<impl Source<Key = K, Record = U>> {
-        self.each(Step::here("map"), move |value| Ok(Some(f(value))))
+        self.each(Step::here("map"), move |_, value| Ok(Some(f(value))))
     }
 
-    /// Changes each record with a function that can fail. The first error ends the stream.
+    /// Changes each record with a function that can fail. The first error ends the stream, unless
+    /// [`on_error`](Pipeline::on_error) comes directly after this step.
     ///
     /// It also lets in an input whose own items are `Result`s:
     ///
@@ -187,17 +188,15 @@ where
     /// # }).unwrap();
     /// ```
     #[track_caller]
-    pub fn try_map<U, E>(
-        self,
-        mut f: impl FnMut(T) -> Result<U, E>,
-    ) -> Pipeline<impl Source<Key = K, Record = U>>
+    pub fn try_map<U, E, F>(self, f: F) -> Pipeline<TryMap<S, F>>
     where
+        F: FnMut(T) -> Result<U, E>,
         E: Into<BoxError>,
     {
-        let step = Step::here("try_map");
-        self.each(step, move |value| match f(value) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => Err(Error::step_failed(step, error.into())),
+        Pipeline::new(TryMap {
+            source: self.events,
+            f,
+            step: Step::here("try_map"),
         })
     }
 
@@ -219,7 +218,7 @@ where
         self,
         mut f: impl FnMut(&T) -> bool,
     ) -> Pipeline<impl Source<Key = K, Record = T>> {
-        self.each(Step::here("filter"), move |value| {
+        self.each(Step::here("filter"), move |_, value| {
             Ok(f(&value).then_some(value))
         })
     }
@@ -243,7 +242,7 @@ where
         mut state: A,
         mut f: impl FnMut(&mut A, T),
     ) -> Pipeline<impl Source<Key = K, Record = A>> {
-        self.each(Step::here("accumulate"), move |value| {
+        self.each(Step::here("accumulate"), move |_, value| {
             f(&mut state, value);
             Ok(Some(state.clone()))
         })
@@ -320,9 +319,9 @@ where
     /// });
     /// # let _ = difference;
     /// ```
-    pub fn graph<U>(
+    pub fn graph<U, M>(
         self,
-        build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U>,
+        build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U, M>,
     ) -> Pipeline<impl Source<Key = K, Record = U>>
     where
         T: Clone + Send + 'static,
@@ -709,7 +708,7 @@ where
     fn each<U>(
         self,
         step: Step,
-        f: impl FnMut(T) -> Result<Option<U>, Error>,
+        f: impl FnMut(&K, T) -> Result<Option<U>, Error>,
     ) -> Pipeline<impl Source<Key = K, Record = U>> {
         Pipeline::new(Each {
             source: self.events,
@@ -974,7 +973,7 @@ impl<S: Unpin, F> Unpin for Each<S, F> {}
 impl<S, F, K, T, U> Stream for Each<S, F>
 where
     S: Source<Key = K, Record = T>,
-    F: FnMut(T) -> Result<Option<U>, Error>,
+    F: FnMut(&K, T) -> Result<Option<U>, Error>,
     K: Key,
 {
     type Item = EventResult<K, U>;
@@ -982,7 +981,7 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
             return Poll::Ready(match ready!(self.source.poll_next_unpin(cx)) {
-                Some(Ok(Event::Record(key, value))) => match (self.f)(value) {
+                Some(Ok(Event::Record(key, value))) => match (self.f)(&key, value) {
                     Ok(Some(value)) => Some(Ok(Event::Record(key, value))),
                     Ok(None) => {
                         ready!(self.turn.poll_go_on(cx));
@@ -1001,8 +1000,146 @@ where
 impl<S, F, K, T, U> Source for Each<S, F>
 where
     S: Source<Key = K, Record = T>,
-    F: FnMut(T) -> Result<Option<U>, Error>,
+    F: FnMut(&K, T) -> Result<Option<U>, Error>,
     K: Key,
+{
+    type Key = K;
+    type Record = U;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+        steps.add(self.step);
+    }
+}
+
+/// The stream of [`Pipeline::try_map`].
+pub struct TryMap<S, F> {
+    source: Fused<S>,
+    f: F,
+    step: Step,
+}
+
+impl<S, F, K, T, U, E> Pipeline<TryMap<S, F>>
+where
+    S: Source<Key = K, Record = T>,
+    F: FnMut(T) -> Result<U, E>,
+    K: Key,
+    E: Into<BoxError>,
+{
+    /// Decides what happens when the function of the [`try_map`](Self::try_map) directly before
+    /// fails.
+    ///
+    /// `g` gets the error, with the key of the record, and returns one of these:
+    ///
+    /// - `Ok(Some(value))` goes on with this value in place of the result. It has the key of the
+    ///   record and its place in the order.
+    /// - `Ok(None)` skips the record, as [`filter`](Self::filter) does. The steps before have already
+    ///   handled it, so an [`accumulate`](Self::accumulate) there has counted it.
+    /// - `Err(error)` ends the stream. To end it with the same error, return `Err(error.into())`.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let lines = futures::stream::iter(["20", "broken", "22"]).pipeline();
+    /// let celsius = lines
+    ///     .try_map(|line| line.parse::<i32>())
+    ///     .on_error(|error| {
+    ///         eprintln!("skipped: {error}");
+    ///         Ok(None)
+    ///     });
+    /// assert_eq!(celsius.try_collect::<Vec<_>>().await?, [20, 22]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// Errors from the steps before are not handled here: they have already ended the stream. An
+    /// input that can go on after a failure gives `Result`s as its records:
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let readings = futures::stream::iter([Ok(20), Err("no answer"), Ok(22)]).pipeline();
+    /// let celsius = readings.try_map(|reading| reading).on_error(|_| Ok(Some(0)));
+    /// assert_eq!(celsius.try_collect::<Vec<_>>().await?, [20, 0, 22]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// The record itself has moved into the function of `try_map`. If `g` needs it, that function
+    /// can put it into its error. The cause is the [`source`](std::error::Error::source) of the
+    /// error.
+    ///
+    /// It has to come directly after the step:
+    ///
+    /// ```compile_fail,E0599
+    /// # use potok::prelude::*;
+    /// let lines = futures::stream::iter(["20", "broken"]).pipeline();
+    /// let celsius = lines.try_map(|line| line.parse::<i32>()).map(|c| c + 1);
+    /// let _ = celsius.on_error(|_| Ok(None));
+    /// ```
+    pub fn on_error(
+        self,
+        mut g: impl FnMut(Error) -> Result<Option<U>, BoxError>,
+    ) -> Pipeline<impl Source<Key = K, Record = U>> {
+        let Self { events, turn } = self;
+        // A pipeline that has already ended has no step left, and stays at its end.
+        let step = events.0.map(|failing| {
+            let (step, mut f) = (failing.step, failing.f);
+            let f = move |key: &K, value| match f(value) {
+                Ok(value) => Ok(Some(value)),
+                Err(error) => {
+                    let error = Error::step_failed(step, error.into()).at_key(key);
+                    g(error).map_err(|error| Error::step_failed(step, error))
+                }
+            };
+            Each {
+                source: failing.source,
+                f,
+                turn: Turn::default(),
+                step,
+            }
+        });
+        Pipeline {
+            events: Fused(step),
+            turn,
+        }
+    }
+}
+
+impl<S: Unpin, F> Unpin for TryMap<S, F> {}
+
+impl<S, F, K, T, U, E> Stream for TryMap<S, F>
+where
+    S: Source<Key = K, Record = T>,
+    F: FnMut(T) -> Result<U, E>,
+    K: Key,
+    E: Into<BoxError>,
+{
+    type Item = EventResult<K, U>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(match ready!(self.source.poll_next_unpin(cx)) {
+            Some(Ok(Event::Record(key, value))) => Some(match (self.f)(value) {
+                Ok(value) => Ok(Event::Record(key, value)),
+                Err(error) => Err(Error::step_failed(self.step, error.into()).at_key(&key)),
+            }),
+            Some(Ok(Event::CompleteTo(key))) => Some(Ok(Event::CompleteTo(key))),
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
+        })
+    }
+}
+
+impl<S, F, K, T, U, E> Source for TryMap<S, F>
+where
+    S: Source<Key = K, Record = T>,
+    F: FnMut(T) -> Result<U, E>,
+    K: Key,
+    E: Into<BoxError>,
 {
     type Key = K;
     type Record = U;

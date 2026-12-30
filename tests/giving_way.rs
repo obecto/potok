@@ -66,6 +66,16 @@ fn a_step_that_leaves_out_every_record() {
         let graph = source.pipeline().graph(|x| x.filter(|_| false));
         gives_way("graph", graph, &taken);
 
+        let fail = |_| Err::<i32, _>("broken");
+        let (source, taken) = endless(|x| x);
+        let skipped = source.pipeline().try_map(fail).on_error(|_| Ok(None));
+        gives_way("on_error", skipped, &taken);
+
+        let (source, taken) = endless(|x| x);
+        let source = source.pipeline();
+        let skipped = source.graph(|x| x.try_map(fail).on_error(|_| Ok(None)));
+        gives_way("on_error in a graph", skipped, &taken);
+
         let (source, taken) = endless(|_| [0; 0]);
         gives_way("flatten", source.pipeline().flatten(), &taken);
 

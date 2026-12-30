@@ -34,27 +34,36 @@ use crate::watch::{Source, Steps};
 ///     n
 /// });
 /// ```
-pub struct Handle<'g, T> {
+///
+/// The third parameter is [`CanFail`] for the result of [`try_map`](Self::try_map), and can be left
+/// out otherwise.
+pub struct Handle<'g, T, M = ()> {
     graph: &'g Builder,
     slot: usize,
     /// The nearest `flatten` before this point.
     items_of: Option<usize>,
     _graph: PhantomData<Brand<'g>>,
-    _value: PhantomData<fn() -> T>,
+    _value: PhantomData<fn() -> (T, M)>,
 }
+
+/// Marks a [`Handle`] whose step can fail, so it has [`on_error`](Handle::on_error).
+///
+/// Apart from that it is a handle like the others. To pass it to a function that takes a
+/// `Handle<T>`, write the function for any `Handle<T, M>`.
+pub enum CanFail {}
 
 /// `Cell` makes the lifetime invariant, so handles of two graphs cannot be mixed.
 type Brand<'g> = Cell<&'g ()>;
 
-impl<T> Clone for Handle<'_, T> {
+impl<T, M> Clone for Handle<'_, T, M> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Handle<'_, T> {}
+impl<T, M> Copy for Handle<'_, T, M> {}
 
-impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
+impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// Changes each record.
     ///
     /// ```
@@ -76,7 +85,8 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         self.step(Step::here("map"), move |value| Ok(value.map(&mut f)))
     }
 
-    /// Changes each record with a function that can fail. The first error ends the stream.
+    /// Changes each record with a function that can fail. The first error ends the stream, unless
+    /// [`on_error`](Handle::on_error) handles it.
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -95,7 +105,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     pub fn try_map<U, E>(
         self,
         mut f: impl FnMut(T) -> Result<U, E> + Send + 'static,
-    ) -> Handle<'g, U>
+    ) -> Handle<'g, U, CanFail>
     where
         U: Send + 'static,
         E: Into<BoxError>,
@@ -105,6 +115,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
             let result = value.map(&mut f).transpose();
             result.map_err(|error| Error::step_failed(step, error.into()))
         })
+        .marked()
     }
 
     /// Keeps the records that match.
@@ -181,10 +192,9 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         let input = self.slot;
         let mut program = self.graph.0.borrow_mut();
         let node = program.nodes.len();
-        program.steps.push(Step::here("flatten"));
         let output = program.connect::<T, T::Item>(input);
         let mut items: Option<T::IntoIter> = None;
-        program.nodes.push(Box::new(move |slots| {
+        program.add(Step::here("flatten"), move |slots| {
             if let Some(value) = slots.take::<T>(input) {
                 items = Some(value.into_iter());
             } else if slots.resume != Some(node) {
@@ -200,7 +210,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
             }
             slots.put(output, item);
             Ok(())
-        }));
+        });
         self.at(output, Some(node))
     }
 
@@ -236,7 +246,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// through a different one, while the graph is built. One branch then has several records where
     /// the other has a single one, and there is no "same record" at which they could meet.
     #[track_caller]
-    pub fn combine_latest<U>(self, other: Handle<'g, U>) -> Handle<'g, (T, U)>
+    pub fn combine_latest<U, N>(self, other: Handle<'g, U, N>) -> Handle<'g, (T, U)>
     where
         U: Clone + Send + 'static,
     {
@@ -275,7 +285,7 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// When the branches went through different [`flatten`](Self::flatten) steps, as in
     /// [`combine_latest`](Self::combine_latest).
     #[track_caller]
-    pub fn with_latest_from<U>(self, other: Handle<'g, U>) -> Handle<'g, (T, U)>
+    pub fn with_latest_from<U, N>(self, other: Handle<'g, U, N>) -> Handle<'g, (T, U)>
     where
         U: Clone + Send + 'static,
     {
@@ -291,10 +301,10 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
 
     /// The common form of the steps where two branches meet.
     #[track_caller]
-    fn join<U, V>(
+    fn join<U, N, V>(
         self,
         operator: &'static str,
-        other: Handle<'g, U>,
+        other: Handle<'g, U, N>,
         mut f: impl FnMut(Option<T>, Option<U>) -> Option<V> + Send + 'static,
     ) -> Handle<'g, V>
     where
@@ -308,14 +318,13 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         );
         let (left, right) = (self.slot, other.slot);
         let mut program = self.graph.0.borrow_mut();
-        program.steps.push(Step::here(operator));
         program.slots.add_use::<U>(right);
         let output = program.connect::<T, V>(left);
-        program.nodes.push(Box::new(move |slots| {
+        program.add(Step::here(operator), move |slots| {
             let value = f(slots.take::<T>(left), slots.take::<U>(right));
             slots.put(output, value);
             Ok(())
-        }));
+        });
         self.at(output, self.items_of)
     }
 
@@ -326,13 +335,12 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     ) -> Handle<'g, U> {
         let input = self.slot;
         let mut program = self.graph.0.borrow_mut();
-        program.steps.push(step);
         let output = program.connect::<T, U>(input);
-        program.nodes.push(Box::new(move |slots| {
+        program.add(step, move |slots| {
             let value = f(slots.take::<T>(input))?;
             slots.put(output, value);
             Ok(())
-        }));
+        });
         self.at(output, self.items_of)
     }
 
@@ -347,9 +355,88 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     }
 }
 
+impl<'g, T> Handle<'g, T, CanFail> {
+    /// Decides what happens when the function of this [`try_map`](Self::try_map) fails.
+    ///
+    /// `g` gets the error, with the key of the record, and returns the value to go on with,
+    /// `Ok(None)` to skip the record, or the error that ends the stream. It is the same as
+    /// [`Pipeline::on_error`](crate::Pipeline::on_error).
+    ///
+    /// For the other branches a skipped record is one that this branch leaves out, as with
+    /// [`filter`](Self::filter).
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let lines = futures::stream::iter(["20", "broken", "22"]).pipeline();
+    /// let celsius = lines.graph(|line| {
+    ///     let number = line.accumulate(0, |number, _| *number += 1);
+    ///     let celsius = line.try_map(|line| line.parse::<i32>()).on_error(|_| Ok(None));
+    ///     celsius.with_latest_from(number)
+    /// });
+    /// assert_eq!(celsius.try_collect::<Vec<_>>().await?, [(20, 1), (22, 3)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// The error belongs to the step, so this holds for every use of its result, also for one that
+    /// was made from a copy of the handle before.
+    ///
+    /// # Panics
+    ///
+    /// When the step already has an `on_error`, while the graph is built.
+    #[track_caller]
+    pub fn on_error(
+        self,
+        mut g: impl FnMut(Error) -> Result<Option<T>, BoxError> + Send + 'static,
+    ) -> Handle<'g, T>
+    where
+        T: Send + 'static,
+    {
+        let output = self.slot;
+        let mut program = self.graph.0.borrow_mut();
+        let node = program.node_of(output);
+        assert!(
+            node.on_error.is_none(),
+            "{} already has an `on_error`",
+            node.step
+        );
+        let step = node.step;
+        node.on_error = Some(Box::new(move |error, slots| {
+            let value = g(error).map_err(|error| Error::step_failed(step, error))?;
+            slots.put(output, value);
+            Ok(())
+        }));
+        self.marked()
+    }
+}
+
+impl<'g, T, M> Handle<'g, T, M> {
+    fn marked<N>(self) -> Handle<'g, T, N> {
+        Handle {
+            graph: self.graph,
+            slot: self.slot,
+            items_of: self.items_of,
+            _graph: PhantomData,
+            _value: PhantomData,
+        }
+    }
+}
+
 struct Builder(RefCell<Program>);
 
-type Node = Box<dyn FnMut(&mut Slots) -> Result<(), Error> + Send>;
+/// A step of a graph. It reads its slots and fills exactly one.
+struct Node {
+    step: Step,
+    run: Run,
+    /// Fills the slot in place of `run` when that fails.
+    on_error: Option<OnError>,
+}
+
+type Run = Box<dyn FnMut(&mut Slots) -> Result<(), Error> + Send>;
+type OnError = Box<dyn FnMut(Error, &mut Slots) -> Result<(), Error> + Send>;
 
 /// The steps of a graph in the order in which they were added.
 ///
@@ -357,8 +444,6 @@ type Node = Box<dyn FnMut(&mut Slots) -> Result<(), Error> + Send>;
 /// everything it depends on.
 struct Program {
     nodes: Vec<Node>,
-    /// The same steps for a watcher.
-    steps: Vec<Step>,
     slots: Slots,
 }
 
@@ -369,15 +454,46 @@ impl Program {
         self.slots.add::<U>()
     }
 
-    /// Runs every step once, for a record or for the next item of an unfinished `flatten`.
-    fn run<T, U>(&mut self, record: Option<T>, output: usize) -> Result<Option<U>, Error>
+    fn add(
+        &mut self,
+        step: Step,
+        run: impl FnMut(&mut Slots) -> Result<(), Error> + Send + 'static,
+    ) {
+        self.nodes.push(Node {
+            step,
+            run: Box::new(run),
+            on_error: None,
+        });
+    }
+
+    /// The step that fills a slot. The first slot is the input, and each step has added one.
+    fn node_of(&mut self, slot: usize) -> &mut Node {
+        &mut self.nodes[slot - 1]
+    }
+
+    /// Runs every step once, for a record or for the next item of an unfinished `flatten`. `key` is
+    /// the one of the record, for an error.
+    fn run<T, U>(
+        &mut self,
+        record: Option<T>,
+        key: &impl Key,
+        output: usize,
+    ) -> Result<Option<U>, Error>
     where
         T: Send + 'static,
         U: Send + 'static,
     {
         self.slots.put(0, record);
         for node in &mut self.nodes {
-            node(&mut self.slots)?;
+            if let Err(error) = (node.run)(&mut self.slots) {
+                let error = error.at_key(key);
+                match &mut node.on_error {
+                    Some(handle) => handle(error, &mut self.slots)
+                        // An error that `handle` made itself has no key yet.
+                        .map_err(|error| error.at_key(key))?,
+                    None => return Err(error),
+                }
+            }
         }
         // Every other reader has had its turn, so this one gets the original without a clone.
         Ok(self.slots.slot::<U>(output).value.take())
@@ -460,15 +576,14 @@ where
     T: Clone + Send + 'static,
     U: Send + 'static,
 {
-    pub(crate) fn new(
+    pub(crate) fn new<M>(
         source: Fused<S>,
-        build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U>,
+        build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U, M>,
     ) -> Self {
         let mut slots = Slots::default();
         let input = slots.add::<T>();
         let builder = Builder(RefCell::new(Program {
             nodes: Vec::new(),
-            steps: Vec::new(),
             slots,
         }));
         let input = Handle {
@@ -521,14 +636,13 @@ where
                     None => return Poll::Ready(None),
                 }
             };
-            let result = this.program.run::<T, U>(record, this.output);
             let key = this.key.as_ref().expect("a record set the key");
-            match result {
+            match this.program.run::<T, U>(record, key, this.output) {
                 Ok(Some(value)) => {
                     return Poll::Ready(Some(Ok(Event::Record(key.clone(), value))));
                 }
                 Ok(None) => ready!(this.turn.poll_go_on(cx)),
-                Err(error) => return Poll::Ready(Some(Err(error.at_key(key)))),
+                Err(error) => return Poll::Ready(Some(Err(error))),
             }
         }
     }
@@ -546,6 +660,8 @@ where
 
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
-        self.program.steps.iter().for_each(|step| steps.add(*step));
+        for node in &self.program.nodes {
+            steps.add(node.step);
+        }
     }
 }

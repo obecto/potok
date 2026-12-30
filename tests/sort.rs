@@ -8,6 +8,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
 use potok::{Error, ErrorKind, Time};
 use proptest::prelude::*;
+use support::clock::Coarse;
 use support::{TestRuntime, delayed};
 
 /// The time and the position in the input.
@@ -393,6 +394,43 @@ fn a_time_that_does_not_fit_never_wraps_around() {
     let second = Duration::from_secs(1);
     assert_eq!(start.later(&second), Some(start + second));
     assert_eq!(start.later(&Duration::MAX), None);
+}
+
+proptest! {
+    /// The clock cuts the distance, and sorting gives the same as with exact times.
+    #[test]
+    fn a_distance_that_is_too_fine_for_the_clock_changes_nothing(
+        times in prop::collection::vec(0_u64..12, 0..20),
+        distance in 0_u64..600,
+    ) {
+        fn sort<K: Time>(
+            times: &[u64],
+            distance: K::Distance,
+            time: impl Fn(u64) -> K,
+        ) -> [Vec<(u64, usize)>; 2] {
+            let records: Vec<_> = times.iter().copied().zip(0..).collect();
+            let mut late = Vec::new();
+            let sorted = stream::iter(records)
+                .pipeline()
+                .sort_by_time(|record: &(u64, usize)| time(record.0), distance, 100)
+                .on_late(|record| late.push(record));
+            let sorted = TestRuntime::new(0).run(sorted.try_collect()).unwrap();
+            [sorted, late]
+        }
+        let exact = sort(&times, distance, |time| time * 100);
+        prop_assert_eq!(sort(&times, distance, Coarse), exact);
+    }
+}
+
+/// It would run out of capacity if the first record waited for the end.
+#[test]
+fn a_distance_that_is_too_fine_for_the_clock_holds_nothing_back() {
+    for (distance, capacity) in [(50, 1), (150, 2)] {
+        let times = stream::iter((0..100).map(Coarse)).pipeline();
+        let sorted = times.sort_by_time(|time| *time, distance, capacity);
+        let sorted: Vec<_> = TestRuntime::new(0).run(sorted.try_collect()).unwrap();
+        assert_eq!(sorted.len(), 100);
+    }
 }
 
 #[test]

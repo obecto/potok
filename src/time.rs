@@ -10,7 +10,16 @@ use crate::event::Key;
 /// [`SystemTime`] with [`Duration`].
 ///
 /// In all three functions `None` means that the time does not fit in the type. They must not wrap
-/// around, and a later time must stay later when both are moved by the same distance.
+/// around, and a later time must not become the earlier one when both are moved by the same distance.
+///
+/// A distance above zero must move the time. Some types are too coarse for some of their distances,
+/// such as a [`SystemTime`] that counts in steps of 100 nanoseconds. Then
+///
+/// - [`later`](Self::later) may cut the distance to what the type can hold. Sorting stays right,
+///   because it only compares the result with other times of the same type.
+/// - [`earlier`](Self::earlier) must return `None`. Windows and sessions move a time forward and back
+///   again, and it is an error if that does not lead to the same time. So they are never shorter than
+///   the program says.
 ///
 /// A program can implement it for its own types:
 ///
@@ -44,7 +53,7 @@ pub trait Time: Key + Ord {
     /// The time that is later by this distance.
     fn later(&self, distance: &Self::Distance) -> Option<Self>;
 
-    /// The time that is earlier by this distance.
+    /// The time that is earlier by exactly this distance.
     fn earlier(&self, distance: &Self::Distance) -> Option<Self>;
 
     /// The last multiple of `step` that is not after this time, counted from the zero of the type.
@@ -61,7 +70,10 @@ impl Time for SystemTime {
     }
 
     fn earlier(&self, distance: &Duration) -> Option<Self> {
-        self.checked_sub(*distance)
+        // On some systems this cuts the distance.
+        let earlier = self.checked_sub(*distance)?;
+        let moved = self.duration_since(earlier).ok()?;
+        (moved == *distance).then_some(earlier)
     }
 
     /// Counted from the Unix epoch.

@@ -2,6 +2,7 @@
 //! the tasks that depends only on the seed.
 #![allow(dead_code)] // Every test file uses a part of it.
 
+pub mod clock;
 pub mod items;
 
 use std::future::Future;

@@ -57,7 +57,8 @@ struct Open<K: Time, V, E> {
     shape: Shape<K>,
     /// In the order of their ends. Each one contains the last record.
     windows: VecDeque<Window<K, V>>,
-    /// The start of the period after the last one that was in `windows` or came out empty.
+    /// The start of the period after the last one that was in `windows` or came out empty. There is
+    /// none before the first record.
     next: Option<K>,
     /// Gives the value of a window without records.
     empty: E,
@@ -77,27 +78,34 @@ impl<K: Time, V, E: Fn() -> V> Open<K, V, E> {
     ///
     /// This also finds the windows without records, one by one, so that a gap of any length takes no
     /// memory.
-    fn pop_due(&mut self, time: &K) -> Option<Window<K, V>> {
+    fn pop_due(&mut self, time: &K) -> Result<Option<Window<K, V>>, ErrorKind> {
         if let Some(first) = self.windows.front() {
-            return if first.end <= *time {
+            let is_due = first.end <= *time;
+            return Ok(if is_due {
                 self.windows.pop_front()
             } else {
                 None
-            };
+            });
         }
-        let Shape::Periods {
-            length,
-            step,
-            with_empty: true,
-        } = &self.shape
+        let (
+            Shape::Periods {
+                length,
+                step,
+                with_empty: true,
+            },
+            Some(start),
+        ) = (&self.shape, &self.next)
         else {
-            return None;
+            return Ok(None);
         };
-        let start = self.next.as_ref()?;
-        let end = start.later(length).filter(|end| end <= time)?;
-        let next = start.later(step);
-        let start = std::mem::replace(&mut self.next, next)?;
-        Some(Window::new(start, end, (self.empty)()))
+        // A period whose end does not fit in the type is never over.
+        if start.later(length).is_none_or(|end| end > *time) {
+            return Ok(None);
+        }
+        let end = exactly_later(start, length)?;
+        let next = exactly_later(start, step)?;
+        let start = self.next.replace(next);
+        Ok(start.map(|start| Window::new(start, end, (self.empty)())))
     }
 
     /// The first window when no more records come. Its time has not gone on to the end.
@@ -112,22 +120,26 @@ impl<K: Time, V, E: Fn() -> V> Open<K, V, E> {
     /// Starts the windows of a record and gives all that contain it. Those that end up to this time
     /// must be gone already.
     fn at(&mut self, time: &K) -> Result<&mut VecDeque<Window<K, V>>, ErrorKind> {
-        const TOO_FAR: ErrorKind = ErrorKind::TimeOutOfRange;
         match &self.shape {
             Shape::Periods { length, step, .. } => {
-                if self.windows.is_empty() {
-                    self.next = Some(first_start(time, length, step).ok_or(TOO_FAR)?);
+                let is_first = self.windows.is_empty();
+                if is_first || self.next.as_ref().is_some_and(|next| next <= time) {
+                    // The last one that contains the record has the latest end. If that does not fit,
+                    // there is no need to go through all the others.
+                    let last = last_start(time, length, step)?;
+                    if is_first {
+                        self.next = Some(first_start(last, time, length, step)?);
+                    }
                 }
                 while let Some(start) = self.next.take_if(|start| *start <= *time) {
-                    let end = start.later(length).ok_or(TOO_FAR)?;
-                    // It fits, because the step is not longer than the length.
-                    self.next = start.later(step);
+                    let end = exactly_later(&start, length)?;
+                    self.next = Some(exactly_later(&start, step)?);
                     let window = Window::new(start, end, (self.empty)());
                     self.windows.push_back(window);
                 }
             }
             Shape::Session { gap } => {
-                let end = time.later(gap).ok_or(TOO_FAR)?;
+                let end = exactly_later(time, gap)?;
                 match self.windows.front_mut() {
                     Some(session) => session.end = end,
                     None => {
@@ -141,19 +153,44 @@ impl<K: Time, V, E: Fn() -> V> Open<K, V, E> {
     }
 }
 
-/// The start of the first period that contains this time.
+/// The time that is later by this distance, which is not zero.
 ///
-/// Periods that would start before the smallest time of the type do not exist. `None` means that
-/// this leaves none.
-fn first_start<K: Time>(time: &K, length: &K::Distance, step: &K::Distance) -> Option<K> {
-    let mut first = time.period_start(step)?;
-    while let Some(start) = first.earlier(step) {
-        if start.later(length).is_some_and(|end| end <= *time) {
+/// It is an error if the type cannot represent it exactly. This does not rely on the type: a time
+/// that does not move would otherwise give windows without an end.
+fn exactly_later<K: Time>(time: &K, distance: &K::Distance) -> Result<K, ErrorKind> {
+    time.later(distance)
+        .filter(|later| later > time && later.earlier(distance).as_ref() == Some(time))
+        .ok_or(ErrorKind::TimeOutOfRange)
+}
+
+/// The start of the last period that contains this time.
+fn last_start<K: Time>(time: &K, length: &K::Distance, step: &K::Distance) -> Result<K, ErrorKind> {
+    let start = time.period_start(step).filter(|start| start <= time);
+    let start = start.ok_or(ErrorKind::TimeOutOfRange)?;
+    if exactly_later(&start, length)? <= *time {
+        return Err(ErrorKind::TimeOutOfRange);
+    }
+    Ok(start)
+}
+
+/// The start of the first period that contains this time, going back from the last one.
+///
+/// Periods that would start before the smallest time of the type do not exist.
+fn first_start<K: Time>(
+    last: K,
+    time: &K,
+    length: &K::Distance,
+    step: &K::Distance,
+) -> Result<K, ErrorKind> {
+    let mut first = last;
+    // Whether the steps are exact shows when the periods start.
+    while let Some(start) = first.earlier(step).filter(|start| *start < first) {
+        if exactly_later(&start, length)? <= *time {
             break;
         }
         first = start;
     }
-    Some(first)
+    Ok(first)
 }
 
 impl<S, K, T> Pipeline<S>
@@ -172,9 +209,9 @@ where
     /// end.
     ///
     /// A window comes out with the first record at or after its end, or with a
-    /// [`CompleteTo`](Event::CompleteTo) for its end or later. When the input ends, the last window
-    /// comes out too, and its `is_complete` is `false`. After an error, unfinished windows do not come
-    /// out.
+    /// [`CompleteTo`](Event::CompleteTo) for its end or later. When the input ends, any windows that
+    /// are still open come out too, and their `is_complete` is `false`. After an error, unfinished
+    /// windows do not come out.
     ///
     /// A period without records gives no window, unless [`with_empty`](Windows::with_empty) asks for
     /// it.
@@ -202,7 +239,9 @@ where
     /// # Errors
     ///
     /// A record ends the stream with [`TimeOutOfRange`](ErrorKind::TimeOutOfRange) if the end of its
-    /// window does not fit in the type of the key, or if no window that contains it does.
+    /// window does not fit in the type of the key, or if no window that contains it does. The same
+    /// happens if the type is too coarse for the length or the step, as with a few nanoseconds for a
+    /// [`SystemTime`](std::time::SystemTime) that counts in steps of 100.
     ///
     /// # Panics
     ///
@@ -246,7 +285,8 @@ where
     /// # Errors
     ///
     /// A session whose end does not fit in the type of the key ends the stream with
-    /// [`TimeOutOfRange`](ErrorKind::TimeOutOfRange).
+    /// [`TimeOutOfRange`](ErrorKind::TimeOutOfRange), and so does a gap for which the type is too
+    /// coarse.
     ///
     /// # Panics
     ///
@@ -290,6 +330,9 @@ where
     ///
     /// A record goes into each period that contains it, so it must be `Clone`. When the input ends,
     /// several windows can be cut short. They come out in the order of their ends.
+    ///
+    /// These can be as many as the steps that fit in the length, and one record can open all of them.
+    /// Each takes work and memory of its own, also with [`accumulate`](Self::accumulate).
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -563,8 +606,13 @@ where
                 return Poll::Ready(this.open.pop_unfinished().map(record));
             }
             if let Some(Event::Record(time, _) | Event::CompleteTo(time)) = &this.next {
-                if let Some(window) = this.open.pop_due(time) {
-                    return Poll::Ready(Some(record(window)));
+                match this.open.pop_due(time) {
+                    Ok(None) => {}
+                    Ok(Some(window)) => return Poll::Ready(Some(record(window))),
+                    Err(kind) => {
+                        let error = Error::new(kind, this.step).at_key(time);
+                        return Poll::Ready(Some(Err(error)));
+                    }
                 }
             }
             match this.next.take() {

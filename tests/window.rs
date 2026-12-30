@@ -2,14 +2,17 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
 use potok::{Error, ErrorKind, Time, Window};
 use proptest::prelude::*;
-use support::TestRuntime;
+use support::clock::Coarse;
 use support::items::{Item, Record, delays, input, read, start};
+use support::{TestRuntime, within_limit};
 
 type Records = Window<u8, Vec<Record>>;
 
@@ -328,6 +331,185 @@ fn a_window_that_does_not_fit_in_the_type_is_an_error() {
     assert_eq!(error.key(), Some("250"));
     let sessions = collect(large().session(5).records(9)).unwrap();
     assert_eq!(sessions.last().map(|w| (w.start, w.end)), Some((250, 255)));
+}
+
+/// There are too many starts before this one to try them all.
+#[test]
+fn a_window_that_does_not_fit_is_found_at_once() {
+    within_limit(|| {
+        let one = stream::iter([u64::MAX]).keyed(|x| *x);
+        let (starts, error) = failure(one.window(u64::MAX).every(1).records(1));
+        assert_eq!(starts, []);
+        assert_eq!(error.kind(), ErrorKind::TimeOutOfRange);
+    });
+}
+
+/// The error comes before any new window, but after those that were already due.
+#[test]
+fn a_window_that_does_not_fit_opens_no_others() {
+    /// Every window starts with a clone of it.
+    #[derive(Debug)]
+    struct Counted(Arc<AtomicUsize>);
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Self(self.0.clone())
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let readings = stream::iter([10_u16, 40_005]).keyed(|x| *x);
+    let windows = readings.window(40_000).every(1);
+    let windows = windows.accumulate(Counted(count.clone()), |_, _| ());
+    let mut starts = Vec::new();
+    let result = TestRuntime::new(0).run(windows.sink(|w| starts.push(w.start)));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimeOutOfRange);
+    assert_eq!(starts, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(count.load(Ordering::SeqCst), 11);
+}
+
+#[test]
+fn a_distance_that_is_too_fine_for_the_clock_is_an_error() {
+    within_limit(|| {
+        let times = || stream::iter([30, 30, 31].map(Coarse)).keyed(|time| *time);
+        for (starts, error) in [
+            failure(times().window(1).records(9)),
+            failure(times().window(1).with_empty().records(9)),
+            failure(times().window(150).records(9)),
+            failure(times().window(1_000_000_000).every(1).records(9)),
+            // Only one of the two fits.
+            failure(times().window(300).every(150).records(9)),
+            failure(times().window(250).every(100).records(9)),
+            failure(times().session(1).records(9)),
+            failure(times().session(150).records(9)),
+        ] {
+            assert_eq!(starts, []);
+            assert_eq!(error.kind(), ErrorKind::TimeOutOfRange);
+            assert_eq!(error.key(), Some("Coarse(30)"));
+        }
+
+        let windows = collect(times().window(200).every(100).records(9)).unwrap();
+        let ends = windows.iter().map(|w| (w.start.0, w.end.0, w.value.len()));
+        let ends: Vec<_> = ends.collect();
+        assert_eq!(ends, [(29, 31, 2), (30, 32, 3), (31, 33, 1)]);
+        let sessions = collect(times().session(100).records(9)).unwrap();
+        let sizes: Vec<_> = sessions.iter().map(|w| w.value.len()).collect();
+        assert_eq!(sizes, [2, 1]);
+    });
+}
+
+/// What a program can get wrong in a type of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Mistake {
+    LaterStays,
+    LaterGoesBack,
+    LaterStopsAt100,
+    /// Only for distances below 10.
+    LaterStaysFrom100,
+    EarlierStays,
+    EarlierGoesOn,
+    PeriodStartsLater,
+    PeriodStartsFarBack,
+    /// Only `later` may do this.
+    BothCutToTens,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Wrong(u64, Mistake);
+
+impl Time for Wrong {
+    type Distance = u64;
+
+    fn later(&self, distance: &u64) -> Option<Self> {
+        let time = match self.1 {
+            Mistake::LaterStays => self.0,
+            Mistake::LaterGoesBack => self.0 - 1,
+            Mistake::LaterStaysFrom100 if self.0 >= 100 && *distance < 10 => self.0,
+            Mistake::LaterStopsAt100 => (self.0 + distance).min(100),
+            Mistake::BothCutToTens => self.0 + distance / 10 * 10,
+            _ => self.0 + distance,
+        };
+        Some(Self(time, self.1))
+    }
+
+    fn earlier(&self, distance: &u64) -> Option<Self> {
+        let time = match self.1 {
+            Mistake::EarlierStays => self.0,
+            Mistake::EarlierGoesOn => self.0 + distance,
+            Mistake::BothCutToTens => self.0.checked_sub(distance / 10 * 10)?,
+            _ => self.0.checked_sub(*distance)?,
+        };
+        Some(Self(time, self.1))
+    }
+
+    fn period_start(&self, step: &u64) -> Option<Self> {
+        let time = match self.1 {
+            Mistake::PeriodStartsLater => self.0 + 1,
+            Mistake::PeriodStartsFarBack => 0,
+            _ => self.0 / step * step,
+        };
+        Some(Self(time, self.1))
+    }
+}
+
+#[test]
+fn a_mistake_in_the_type_of_the_time_is_an_error() {
+    use Mistake::*;
+    within_limit(|| {
+        for mistake in [
+            LaterStays,
+            LaterGoesBack,
+            LaterStopsAt100,
+            EarlierStays,
+            EarlierGoesOn,
+            PeriodStartsLater,
+            PeriodStartsFarBack,
+        ] {
+            let one = || stream::iter([Wrong(100, mistake)]).keyed(|time| *time);
+            let mut errors = vec![
+                failure(one().window(10).records(9)),
+                failure(one().window(10).every(5).records(9)),
+            ];
+            // A session does not ask for the start of a period.
+            if mistake < PeriodStartsLater {
+                errors.push(failure(one().session(10).records(9)));
+            }
+            for (starts, error) in errors {
+                assert_eq!(starts, []);
+                assert_eq!(error.kind(), ErrorKind::TimeOutOfRange, "{mistake:?}");
+            }
+        }
+
+        // A distance of 5 does not move the time in either direction. In the second case the length is
+        // right, but the step is not.
+        let one = || stream::iter([Wrong(100, BothCutToTens)]).keyed(|time| *time);
+        for (starts, error) in [
+            failure(one().window(5).records(9)),
+            failure(one().window(10).every(5).records(9)),
+            failure(one().session(5).records(9)),
+        ] {
+            assert_eq!(starts, []);
+            assert_eq!(error.kind(), ErrorKind::TimeOutOfRange);
+        }
+
+        // Here it shows only between the records: first the length is wrong, then the step.
+        for (mistake, expected) in [
+            (LaterStopsAt100, &[70, 75, 80, 85, 90][..]),
+            (LaterStaysFrom100, &[70, 75, 80, 85, 90, 95]),
+        ] {
+            let time = |time| Wrong(time, mistake);
+            for last in [Event::CompleteTo(time(300)), Event::Record(time(300), ())] {
+                let events = stream::iter([Event::Record(time(75), ()), last]);
+                let windows = potok::from_events(events).window(10).every(5).with_empty();
+                let mut starts = Vec::new();
+                let windows = windows.accumulate((), |_, _| ());
+                let result = TestRuntime::new(0).run(windows.sink(|w| starts.push(w.start.0)));
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::TimeOutOfRange);
+                assert_eq!(error.key(), Some(format!("{:?}", time(300)).as_str()));
+                assert_eq!(starts, expected);
+            }
+        }
+    });
 }
 
 #[test]

@@ -383,6 +383,42 @@ fn a_capacity_of_zero_is_refused() {
     drop(times(&[]).sort_by_time(|x| *x, 5, 0));
 }
 
+/// Sorting relies on it.
+#[test]
+fn neighbouring_times_stay_in_order() {
+    fn check<K: Time + std::fmt::Debug>(times: [K; 2], distances: &[K::Distance]) {
+        assert!(times[0] < times[1]);
+        for distance in distances {
+            let [Some(first), Some(second)] = times.each_ref().map(|time| time.later(distance))
+            else {
+                continue;
+            };
+            assert!(first < second, "{times:?} became {first:?} and {second:?}");
+        }
+    }
+    macro_rules! integers {
+        ($($time:ident, $distance:ident;)*) => {$(
+            let (min, middle, max) = ($time::MIN, $time::MAX / 2, $time::MAX);
+            let distances = [0, 1, 7, $distance::MAX / 2, $distance::MAX - 1, $distance::MAX];
+            for first in [min, min + 1, middle, max - 8, max - 1] {
+                check([first, first + 1], &distances);
+            }
+        )*};
+    }
+    integers! {
+        u8, u8; u16, u16; u32, u32; u64, u64; u128, u128; usize, usize;
+        i8, u8; i16, u16; i32, u32; i64, u64; i128, u128; isize, usize;
+    }
+
+    // The clock can hold this step on every system.
+    let step = Duration::from_nanos(100);
+    let distances = [0, 1, 50, 99, 100, 150, 1_000_000_001].map(Duration::from_nanos);
+    let start = SystemTime::UNIX_EPOCH;
+    for first in [start - Duration::from_secs(1), start - step, start] {
+        check([first, first + step], &distances);
+    }
+}
+
 #[test]
 fn a_time_that_does_not_fit_never_wraps_around() {
     assert_eq!(250_u8.later(&5), Some(255));
@@ -397,9 +433,9 @@ fn a_time_that_does_not_fit_never_wraps_around() {
 }
 
 proptest! {
-    /// The clock cuts the distance, and sorting gives the same as with exact times.
+    /// The clock cuts the distance. The order and the late records are the same as with exact times.
     #[test]
-    fn a_distance_that_is_too_fine_for_the_clock_changes_nothing(
+    fn a_distance_that_is_too_fine_for_the_clock_keeps_the_order(
         times in prop::collection::vec(0_u64..12, 0..20),
         distance in 0_u64..600,
     ) {

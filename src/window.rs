@@ -331,8 +331,9 @@ where
     /// A record goes into each period that contains it, so it must be `Clone`. When the input ends,
     /// several windows can be cut short. They come out in the order of their ends.
     ///
-    /// These can be as many as the steps that fit in the length, and one record can open all of them.
-    /// Each takes work and memory of its own, also with [`accumulate`](Self::accumulate).
+    /// The number of windows that overlap is the length divided by the step, rounded up:
+    /// `window(5).every(2)` can have three open. One record can open all of them. Each takes work and
+    /// memory of its own, also with [`accumulate`](Self::accumulate).
     ///
     /// ```
     /// use futures::TryStreamExt;

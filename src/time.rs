@@ -10,13 +10,16 @@ use crate::event::Key;
 /// [`SystemTime`] with [`Duration`].
 ///
 /// In all three functions `None` means that the time does not fit in the type. They must not wrap
-/// around, and a later time must not become the earlier one when both are moved by the same distance.
+/// around, and a later time must stay later when both are moved by the same distance and both results
+/// fit.
 ///
 /// A distance above zero must move the time. Some types are too coarse for some of their distances,
 /// such as a [`SystemTime`] that counts in steps of 100 nanoseconds. Then
 ///
-/// - [`later`](Self::later) may cut the distance to what the type can hold. Sorting stays right,
-///   because it only compares the result with other times of the same type.
+/// - [`later`](Self::later) may cut the distance to what the type can hold, but only if two different
+///   times never become equal by that. This is so when the type counts in equal steps. Sorting then
+///   gives the same order and finds the same records late, but it can send a record on a little
+///   earlier.
 /// - [`earlier`](Self::earlier) must return `None`. Windows and sessions move a time forward and back
 ///   again, and it is an error if that does not lead to the same time. So they are never shorter than
 ///   the program says.

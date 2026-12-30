@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 13 · 30 December 2026**
+**Draft 14 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -277,6 +277,13 @@ depend only on the order inside each input.
 that time is complete ([section 5](#5-time)), so a quiet other input holds the main one back. To use only records
 from before that time, give the other input a key that is later by the smallest step of its time type.
 
+Only a record of the main input waits for the other one. The signals, the end and an error of the main input
+come through in their place. An error of the other input comes out when a main record needs a value from that
+time or later. If it has no time, its place is right after the last record or signal of that input. If the
+other input ends without a record, the stream ends at the next main record. So the result never depends on
+which input is faster. If the main input is quiet, whoever [watches](#watching) the pipeline still learns of the
+failure at once.
+
 `join_within` reads the input that is behind in time, so it holds only records that can still find a pair.
 If one input has more of them than the capacity, that is an error, because waiting would never free any room.
 
@@ -331,7 +338,8 @@ the time of its end as its key. Operators that need time accept only keyed strea
 Operators that calculate with time, such as `window` and `delay`, also need a key that implements `Time`: it
 can be moved by a distance and knows where a period starts. potok implements it for integers, with integer
 distances, and for `SystemTime`, with `Duration`. A program can implement it for its own types. A time that
-does not fit in the type is an error and never wraps around.
+does not fit in the type is an error and never wraps around. If potok only needs it for a comparison, it is
+later than every other time instead. `sort_by_time` then holds the record until the end.
 
 Any type can be a key if it can be ordered, cloned and printed, and is `Send`, `Sync` and `'static`. An error
 carries the key of the record that failed, and errors must be able to move between threads and be shared.
@@ -370,75 +378,31 @@ the place in the program where its key was set, and an input from a list also by
 
 An input that is slightly out of order uses `sort_by_time(key, distance, capacity)` instead of `keyed`. It holds
 records until a key that is `distance` later has arrived, then sends them on in order. Records with equal
-keys stay in the order in which they came. A record that is later than the distance allows is an error,
-unless the program gives a function that receives such records. If the capacity is reached first, that is
-an error too, because waiting would never free any room.
+keys stay in the order in which they came. A record that is late by exactly the distance is still in time.
+
+- **A record that is later than that is an error**, unless the program says what to do with it. The function in
+  `sort_by_time(..).on_late(|record| ..)` receives such records, and the stream goes on.
+- **More held records than the capacity are an error too**, because waiting would never free any room.
+- **Before any error, the held records are sent on in order.** This is the same when the input itself fails.
+- **`CompleteTo` from before the step does not pass it**, as with `keyed`, because it is about another key. If the
+  input is quiet, the last records therefore wait for the next one or for the end.
+
+An input that is out of order but knows when a time is complete gives `Event`s as its records and uses
+`sort_events(distance, capacity)`. Their keys may be out of order. A `CompleteTo(t)` among them sends on
+everything held up to `t` and then goes on itself, so a quiet input does not hold anything back.
 
 ## 6. State
 
-The state of a pipeline can be saved between two records and restored later, for example after a restart.
-It includes open windows, records that wait inside an operator and the position in every input. If each
-input continues right after its saved position, the output is the same as without the interruption.
+A pipeline keeps its state in memory: running values, open windows and records that wait for others. When the
+program stops, this state is gone.
 
-```rust
-let total = payments
-    .named("payments")
-    .position(|p| p.number)
-    .accumulate(0, |total, p| *total += p.amount)
-    .saved_as("total", 1);
-```
+A program that starts again reads its stored input from an earlier point and leaves out the results it already
+has. For windows, joins and `sliding` it is enough to go back as far as they look. A value that `accumulate` has
+kept since the beginning can be stored by the program and given as the start value.
 
-- **The reader saves**, between two reads, with `save().await`. Records that it has already read count as done.
-  If it stops waiting for `save`, the pipeline goes on as before.
-- **Each input has a name and a position.** `position` says how to read it from a record, for example a number or
-  an offset. The program opens the input right after the saved position, builds the pipeline again and calls
-  `restore` before the first read.
-- **`state.position("payments")` tells where to open the input:** at the `Start`, `After` a position, or not at all
-  because it has `Ended`. A name that the state does not contain is an error.
-- **An input that has ended stays ended.** potok does not read it again after a restore, because the operators have
-  already sent what they held at its end. An input that will get more records later should therefore wait
-  instead of ending. An operator can read ahead, so the end may be seen before all records have come out.
-- **`position` belongs to the input**, so no step may come before it except the input's own `keyed`. The last key
-  is then saved with the position, and the order check goes on from there. A `keyed` further down is a step
-  with state like any other. So is `sort_by_time`, which holds records and therefore comes after `position`.
-- **Every step with state has a name and a version**, given by the author with `saved_as` right after the step.
-  This includes steps that only hold records, such as `buffer` and `merge`. `save` fails if names are missing
-  or repeated, and lists all of those steps. A restore with a missing step, an unknown step or another
-  version is an error.
-- **A graph with a `flatten` or `chunks` needs a name too**, besides the names of those steps:
-  `graph(..).saved_as("items", 1)`. The steps save the items they hold, and the graph saves the key that belongs to
-  them.
-- **Changing the state is explicit.** The author can supply a function that converts an older version.
-- **Records that wait inside the pipeline are saved too**, for example in a buffer or a half-read `flatten`. For an
-  open call of `map_async` its input is saved, and the call is made again after a restore. The service that is
-  called must allow that.
-- **What is left of a `flatten` must have an end.** `saved_as` after it therefore accepts only iterators that know
-  how many items are left (`ExactSizeIterator`), such as those of a `Vec` or a `HashMap`. The compiler refuses
-  the others, for example `0..` or a filtered iterator. The items of a finite one can be collected first.
-- **An error that waits inside makes `save` fail** and name where the error comes from. The position of the input may
-  already be past the failed record, which would then be missing after a restore without anyone noticing.
-  The reader still gets the error in its place, and after that `save` fails as well. The state saved before
-  stays valid: a restore from it reads the record again.
-- **The program chooses the format and the place.** `save` gives one `State` value that implements `serde`, as an
-  optional feature. It can be read back from any format that describes its own values, such as JSON or CBOR.
-  potok does not write files.
-- **Every value comes back exactly as it was.** Some formats would change it without an error. JSON turns `NaN` and
-  `Some(None)` into `null`, and some readers change the last digit of a decimal number. `State` writes such
-  values in a form of its own that the format keeps.
-
-potok cannot see what a function keeps for itself. A closure given to `map` or a similar step should therefore
-keep nothing that affects the result. That is what `accumulate` is for.
-
-A function in `stream` can keep anything, so `save` fails for it unless the author chooses one of these:
-
-- **`stream_from(start, function)` gives its state together with its records.** The function receives the state to
-  start from: `start`, or the saved one after a restore. It sends with `out.send(record, &state)`, where `state`
-  is what it needs to go on after that record. `out.keep(&state)` does the same when there is no record to
-  send. A save always holds the state that belongs to the last record that went out.
-- **`stream(function).stateless()` declares that there is nothing to save.** After a restore the function starts from
-  the beginning.
-
-The inputs that such a function reads are not visible to potok. Their positions belong in its state.
+Saving and restoring the state of a whole pipeline may come later as an optional addition. It does not shape
+the rest of the library: no operator is limited or left out because of it, records need no `serde`, and a
+program that does not use it does not pay for it.
 
 ## 7. Flow control
 
@@ -463,8 +427,8 @@ the readers.
 
 `watch()` gives a handle that can be used from another task while the pipeline runs. At any moment it shows the
 capacity and fill level of every buffer, how long sending has been blocked and the key of the last processed
-record. Steps are listed from the inputs to the output, with their operator, their place in the program and
-the name from `saved_as`, if there is one. potok also names what the others are waiting for:
+record. Steps are listed from the inputs to the output, with their operator and their place in the program.
+potok also names what the others are waiting for:
 
 - **a slow step**: the one that reads from the last full buffer on the way to the output
 - **a slow reader**, if the output itself is full
@@ -535,8 +499,6 @@ An operator is finished when it passes the checks that apply to it.
 | Example from the documentation | It compiles, runs and gives the result that is shown. |
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
-| Save and restore | The output matches a run without an interruption, wherever it is stopped. A step without a name, or an error that waits inside, makes `save` fail. Every value is the same after JSON and CBOR, including `NaN`, `Some(None)` and the last digit of a number. |
-| State of another version | Restoring it fails, unless the author supplied a conversion. |
 | A record that goes back in time | The error names the input and both keys. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
@@ -560,7 +522,7 @@ An operator is finished when it passes the checks that apply to it.
 | How does an input say that a time is complete? | With `CompleteTo(t)` inside the stream. | It keeps its place among the records. |
 | What happens to a record that goes back in time? | It is an error. Sorting is a separate step with a limit. | Other operators can rely on the order, and no data disappears unnoticed. |
 | Which errors can be handled? | Those of a function that failed for one record. | The steps before it are intact, so the stream can go on. |
-| Who stores state? | The program. potok checks names and versions. | Storage needs differ, and restoring the wrong state must not go unnoticed. |
+| How does a program go on after a restart? | It reads stored input again from an earlier point. | Operators that work by time give the same results again, and all of them can stay simple. |
 | Does an empty period give a window? | Only if the program asks for it. | A long gap would otherwise bring many results that nobody expects. |
 | What limits a window? | A capacity, or a running value instead of records. | A period of time says nothing about how much comes in it. |
 | What happens when a buffer is full? | The sender waits. | Memory stays bounded and data is kept. |

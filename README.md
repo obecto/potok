@@ -53,7 +53,6 @@ while let Some(value) = comfort.try_next().await? {
 | **Branch** | Split a stream, process the parts differently and bring them together again |
 | **Call other services** | Run async work for many records at once and keep their order |
 | **Replay** | Run the same pipeline over stored data and get the same result as live |
-| **Continue** | Save the state of a pipeline and carry on from the same place |
 
 ## A few examples
 
@@ -127,13 +126,13 @@ full each buffer is and which step the others are waiting for.
 
 - [x] Specification
 - [x] **Core:** transform operators, `graph`, buffers, custom streams, keyed streams, `merge` and `union`
-- [ ] **Foundation:** watching a pipeline, handling errors, saving and restoring
+- [x] **Foundation:** watching a pipeline and handling errors
 - [ ] **Time:** joining by time, sorting, windows
 - [ ] **Async and live:** `map_async`, joining stored and live data, limits for live inputs
 - [ ] **The full set:** several readers of one stream, separate state for each key, and the remaining operators
 - [ ] **First release** on crates.io, with a guide and runnable examples
 
-Python bindings may follow if there is a need for them.
+Python bindings, and saving the state of a pipeline, may follow if there is a need for them.
 
 ## Learn more and take part
 

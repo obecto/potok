@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 6 · 30 December 2026**
+**Draft 7 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -207,6 +207,13 @@ example, `a.combine_latest(b).with_latest_from(c)` gives a result for each new `
 When an input of these two ends, its latest value stays in use. If it ends without ever having sent a
 value, no result is possible any more. The combined stream then ends and stops its other input. Whatever
 that input would still have sent, including a signal or an error, is not read.
+
+`union`, `combine_latest` and `with_latest_from` take what is ready when they look. An input can have
+nothing ready although more is coming: its source may be slow, or a step before it may be giving way
+([section 2](#running-a-pipeline)). The operator then goes on with the other input and the latest value it
+has. So the way stored data is read can change which values meet. If both inputs always have a record ready,
+one of them can also fall further behind with every such pause. Where values have to match in time, use
+`join_as_of`.
 
 ### Inside a graph
 

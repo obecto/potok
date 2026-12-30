@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 4 · 30 December 2026**
+**Draft 5 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -60,8 +60,9 @@ let range = readings.graph(|r| {
 });
 ```
 
-In the other examples `readings` is already a pipeline. The records in a graph must be `Clone`. Only the
-second and later uses of a handle make a copy.
+In the other examples `readings` is already a pipeline. The records in a graph must be `Clone`. Handing
+a record to the steps makes a copy only for the second and later uses of a handle. A step that remembers
+records, such as `combine_latest`, makes its own copies as well.
 
 A stream can also be written as an async function that reads any number of inputs. Inside, it can
 combine them, call other services or run a graph. This is the general form, and it is always available:
@@ -90,6 +91,9 @@ The function may use `?` on any error. An error ends the stream, as described in
   cannot be mistaken for a normal end. The usual loop is `while let Some(x) = stream.try_next().await?`.
 - **Neighboring synchronous steps run as one.** A record passes through all of them before the next one
   starts.
+- **Every operator gives way.** After a limited amount of work it returns control to the runtime, even if its
+  input always has a record ready and nothing comes out. Other tasks can run, inputs that are combined
+  by arrival get their turn, and a dropped pipeline can stop.
 - **Branches of a graph stay together.** When they meet again, the result never combines the new value of
   one branch with the old value of another for the same record.
 
@@ -240,7 +244,8 @@ A window can close, and a merge can go on, only when no earlier record can come.
   with key `t` may still follow.
 - **`CompleteTo(t)`.** A signal that no more records with a key up to and including `t` will come. It
   travels in the stream together with the records, so it cannot overtake them. Operators pass it on.
-  An input sends it through `from_events`, and `into_events` lets a program read it.
+  An input sends it through `from_events`, and `into_events` lets a program read it. In a `merge`, a signal
+  takes its place by time like a record, so it does not depend on which input is faster either.
 - **The end of the input.**
 
 A quiet input holds back the operators that depend on it. An input that can be quiet for long should
@@ -249,7 +254,8 @@ therefore send `CompleteTo` now and then.
 ### Order
 
 A keyed input must be ordered. A record with a key below the previous one, or at or below the last
-`CompleteTo`, is an error that names the input and both keys.
+`CompleteTo`, is an error that names the input and both keys. An input without a name (`named`) is shown by
+the place in the program where its key was set, and an input from a list also by its position there.
 
 An input that is slightly out of order goes through `sort_by_time(distance, capacity)` first. It holds
 records until a key that is `distance` later has arrived, then sends them on in order. A record that is
@@ -335,6 +341,7 @@ Every operator passes the checks that apply to it.
 | State of another version | Restoring it fails, unless the author supplied a conversion. |
 | A record that goes back in time | The error names the input and both keys. |
 | A failing step | Earlier results arrive, and the error names the step. |
+| An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |
 | Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All arrive in order. |
 | One slow step or quiet input | It is the one that is named, also in a graph with branches. |

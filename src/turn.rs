@@ -6,6 +6,9 @@ use std::task::{Context, Poll};
 pub(crate) const LIMIT: u32 = 128;
 
 /// Returns to the runtime and asks it to continue this task when the others have had their turn.
+///
+/// This is rare. Marked as such, it costs the loops around records measurably less.
+#[cold]
 pub(crate) fn give_way<T>(cx: &mut Context<'_>) -> Poll<T> {
     cx.waker().wake_by_ref();
     Poll::Pending
@@ -25,6 +28,7 @@ pub(crate) struct Turn(u32);
 impl Turn {
     /// Asked before the next record is taken. `Pending` means that the turn is over: the caller
     /// keeps what it has, returns, and is polled again later.
+    #[inline]
     pub(crate) fn poll_go_on(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if self.0 < LIMIT {
             self.0 += 1;

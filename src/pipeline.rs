@@ -499,14 +499,7 @@ where
     ///
     /// [`try_from_events`] is the way back into a pipeline.
     pub fn into_events(self) -> impl Stream<Item = EventResult<K, T>> + Unpin {
-        let Self {
-            mut events,
-            mut turn,
-        } = self;
-        stream::poll_fn(move |cx| {
-            ready!(turn.poll_go_on(cx));
-            events.poll_next_unpin(cx)
-        })
+        Events(self)
     }
 
     /// The common form of all steps that turn a record into at most one other.
@@ -602,6 +595,21 @@ where
         // Before the record is taken, or it would be lost.
         ready!(self.turn.poll_go_on(cx));
         self.poll_record(cx)
+    }
+}
+
+/// The records and signals of a pipeline. Every read counts here too.
+struct Events<S>(Pipeline<S>);
+
+impl<S, K, T> Stream for Events<S>
+where
+    S: Stream<Item = EventResult<K, T>> + Unpin,
+{
+    type Item = EventResult<K, T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        ready!(self.0.turn.poll_go_on(cx));
+        self.0.events.poll_next_unpin(cx)
     }
 }
 

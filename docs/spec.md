@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 10 · 30 December 2026**
+**Draft 11 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -160,6 +160,7 @@ A branch of a graph cannot end alone, so `take`, `take_while` and `take_until` a
 | `sliding(n)` | The last `n` records, each time a new one comes. The first result comes with record `n`. |
 | `window(length)` | Groups by equal periods of time. |
 | `window(length).every(step)` | Periods that overlap. |
+| `window(length).with_empty()` | Also gives the periods without records. |
 | `session(gap)` | A group ends when nothing has come for `gap`. |
 | `group_by(group, n)` | The next step keeps separate state for each group, for up to `n` groups. |
 
@@ -184,7 +185,11 @@ let totals = payments
 - **A window includes its start but not its end.** A record exactly on the border belongs to the later one.
   Windows start at multiples of the length, or of the step with `every`, counted from the zero of the time
   type. For `SystemTime` that is the Unix epoch.
-- **A period without records gives no window.**
+- **A period without records gives no window**, unless the program asks for it with `with_empty()`. Its value is
+  then an empty list, or the start value of `accumulate`. These windows begin after the first record and come
+  one by one, each when its time is complete. A gap of any length therefore takes no memory, but a wrong time
+  far ahead gives a window for every period up to it. With `group_by`, each group gets its own, until it ends.
+  To repeat the last known value instead, keep it in an `accumulate` after the window.
 - **A session ends `gap` after its last record.** A record that comes exactly then starts a new one.
 - **A chunk has the key of its last record.** A `CompleteTo` that comes while a chunk is filling waits for it,
   because the chunk may not come after its time was declared complete.
@@ -202,7 +207,7 @@ come out in the order in which the groups first appeared.
 | `delay(d)` | Adds `d` to the key of each record and signal. It does not wait. |
 | `debounce(d)` | A record goes on once nothing newer has come for `d`. |
 | `throttle(d)` | At most one record per period. |
-| `sample(d)` | The latest record at the end of each period. |
+| `sample(d)` | The latest record at the end of each period. A period without records gives nothing. |
 
 These also use the time in the data. The last three leave records out because that is what they are for.
 
@@ -261,7 +266,8 @@ on which input is faster. The others respond to the order of arrival, except `zi
 depend only on the order inside each input.
 
 `join_as_of` uses the last of several other records with the same time. It therefore gives a result only when
-that time is complete ([section 5](#5-time)), so a quiet other input holds the main one back.
+that time is complete ([section 5](#5-time)), so a quiet other input holds the main one back. To use only records
+from before that time, give the other input a key that is later by the smallest step of its time type.
 
 `join_within` reads the input that is behind in time, so it holds only records that can still find a pair.
 If one input has more of them than the capacity, that is an error, because waiting would never free any room.
@@ -517,6 +523,7 @@ An operator is finished when it passes the checks that apply to it.
 | What happens to a record that goes back in time? | It is an error. Sorting is a separate step with a limit. | Other operators can rely on the order, and no data disappears unnoticed. |
 | Which errors can be handled? | Those of a function that failed for one record. | The steps before it are intact, so the stream can go on. |
 | Who stores state? | The program. potok checks names and versions. | Storage needs differ, and restoring the wrong state must not go unnoticed. |
+| Does an empty period give a window? | Only if the program asks for it. | A long gap would otherwise bring many results that nobody expects. |
 | What limits a window? | A capacity, or a running value instead of records. | A period of time says nothing about how much comes in it. |
 | What happens when a buffer is full? | The sender waits. | Memory stays bounded and data is kept. |
 

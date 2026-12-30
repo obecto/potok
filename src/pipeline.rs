@@ -1074,8 +1074,8 @@ where
     /// error.
     ///
     /// `g` always gets an error of this step. When the function returns an [`Error`] of another
-    /// pipeline, that one is the cause, while without `on_error` it goes to the reader unchanged and
-    /// still names its own step and key.
+    /// pipeline, that one is the cause. Without `on_error`, the error keeps its original step and any
+    /// key it already has. If it has no key, it takes the current record's key, if any.
     ///
     /// It has to come directly after the step:
     ///

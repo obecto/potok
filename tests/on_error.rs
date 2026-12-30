@@ -137,9 +137,18 @@ fn foreign() -> Error {
     error
 }
 
+/// The same without a key.
+fn foreign_without_key() -> Error {
+    let source = stream::iter([90]).pipeline();
+    let (_, error) = read(source.try_map(check));
+    let error = error.unwrap();
+    assert_eq!(error.key(), None);
+    error
+}
+
 /// Three records. The second one brings along the error of another pipeline.
-fn with_foreign() -> Pipeline<impl potok::Source<Key = i32, Record = Shared>> {
-    stream::iter([(1, Ok(1)), (2, Err(foreign())), (3, Ok(3))])
+fn with(foreign: Error) -> Pipeline<impl potok::Source<Key = i32, Record = Shared>> {
+    stream::iter([(1, Ok(1)), (2, Err(foreign)), (3, Ok(3))])
         .keyed(|r| r.0)
         .map(|r| Arc::new(Mutex::new(Some(r.1))))
 }
@@ -156,8 +165,8 @@ fn foreign_in_both_forms(
     handler: fn(Error) -> Result<Option<i32>, BoxError>,
 ) -> [(Vec<i32>, Option<Error>); 2] {
     [
-        read(with_foreign().try_map(open).on_error(handler)),
-        read(with_foreign().graph(|r| r.try_map(open).on_error(handler))),
+        read(with(foreign()).try_map(open).on_error(handler)),
+        read(with(foreign()).graph(|r| r.try_map(open).on_error(handler))),
     ]
 }
 
@@ -195,15 +204,34 @@ fn an_error_of_another_pipeline_is_the_cause_of_the_one_that_ends_the_stream() {
 }
 
 #[test]
-fn without_a_handler_an_error_of_another_pipeline_stays_as_it_is() {
-    let chain = read(with_foreign().try_map(open));
-    let graph = read(with_foreign().graph(|r| r.try_map(open)));
-    for (results, error) in [chain, graph] {
+fn without_a_handler_an_error_of_another_pipeline_keeps_its_step_and_key() {
+    let chain = |foreign| read(with(foreign).try_map(open));
+    let graph = |foreign| read(with(foreign).graph(|r| r.try_map(open)));
+    for (results, error) in [chain(foreign()), graph(foreign())] {
         assert_eq!(results, [1]);
         let error = error.unwrap();
         assert_eq!(error.kind(), ErrorKind::BackInTime);
         assert_eq!(error.step().operator, "keyed");
         assert_eq!(error.key(), Some("90"));
+    }
+
+    // Only a missing key is filled in, also when the handler returns such an error.
+    let step = foreign_without_key().step();
+    let handler = || {
+        let mut other = Some(foreign_without_key());
+        move |_: Error| Err(other.take().unwrap().into())
+    };
+    for (results, error) in [
+        chain(foreign_without_key()),
+        graph(foreign_without_key()),
+        read(with(foreign()).try_map(open).on_error(handler())),
+        read(with(foreign()).graph(|r| r.try_map(open).on_error(handler()))),
+    ] {
+        assert_eq!(results, [1]);
+        let error = error.unwrap();
+        assert_eq!(error.step(), step);
+        assert_eq!(error.key(), Some("2"));
+        assert_eq!(refused(&error), 90);
     }
 }
 

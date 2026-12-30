@@ -1,5 +1,7 @@
 //! The adapter for Tokio, on real threads.
 
+mod support;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -7,6 +9,9 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
 use potok::{ErrorKind, TokioRuntime};
+use support::within_limit;
+
+type Unkeyed<T> = potok::EventResult<potok::Unkeyed, T>;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn records_cross_threads_in_order() {
@@ -82,6 +87,59 @@ async fn dropping_stops_the_tasks() {
     })
     .await
     .expect("the task and its source are dropped");
+}
+
+/// On a single thread, the task of the buffer runs only when the busy input gives way.
+#[test]
+fn a_busy_input_lets_the_other_one_start() {
+    let on_one_thread = |test: fn() -> futures::future::BoxFuture<'static, ()>| {
+        within_limit(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(test());
+        });
+    };
+    fn busy() -> Pipeline<impl futures::Stream<Item = Unkeyed<i32>> + Unpin + Send> {
+        stream::repeat(1).pipeline()
+    }
+    fn other() -> Pipeline<impl futures::Stream<Item = Unkeyed<i32>> + Unpin + Send> {
+        stream::iter([2]).pipeline().buffer(1)
+    }
+    on_one_thread(|| {
+        Box::pin(async {
+            let mut pairs = busy().combine_latest(other());
+            assert_eq!(pairs.try_next().await.unwrap(), Some((1, 2)));
+        })
+    });
+    on_one_thread(|| {
+        Box::pin(async {
+            let mut pairs = busy().with_latest_from(other());
+            assert_eq!(pairs.try_next().await.unwrap(), Some((1, 2)));
+        })
+    });
+    on_one_thread(|| {
+        Box::pin(async {
+            let mut both = busy().union(other());
+            while both.try_next().await.unwrap() != Some(2) {}
+        })
+    });
+}
+
+/// Only another task can stop these, so they must let it run.
+#[test]
+fn a_busy_pipeline_can_be_cancelled() {
+    within_limit(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        runtime.unwrap().block_on(async {
+            let numbers = || stream::repeat(1).pipeline();
+            let short = Duration::from_millis(10);
+            let sink = tokio::time::timeout(short, numbers().sink(drop));
+            assert!(sink.await.is_err());
+            let sink = tokio::time::timeout(short, numbers().filter(|_| false).sink(drop));
+            assert!(sink.await.is_err());
+        });
+    });
 }
 
 #[test]

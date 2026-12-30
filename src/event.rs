@@ -21,15 +21,16 @@ pub type EventResult<K, T> = Result<Event<K, T>, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unkeyed;
 
-/// The key of a stream: anything that can be ordered, copied and printed, or [`Unkeyed`].
+/// The key of a stream: anything that can be ordered, copied, printed and shared between threads,
+/// or [`Unkeyed`].
 ///
 /// This is implemented for every suitable type. There is no need to implement it by hand.
-pub trait Key: Clone + Send + 'static {
+pub trait Key: Clone + Send + Sync + 'static {
     /// The key as text for an error message, or `None` for a stream without keys.
     fn describe(&self) -> Option<String>;
 }
 
-impl<K: Ord + Clone + Debug + Send + 'static> Key for K {
+impl<K: Ord + Clone + Debug + Send + Sync + 'static> Key for K {
     fn describe(&self) -> Option<String> {
         Some(format!("{self:?}"))
     }

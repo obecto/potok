@@ -1,6 +1,9 @@
+use std::any::Any;
 use std::error::Error as StdError;
 use std::fmt;
 use std::panic::Location;
+
+use crate::event::Key;
 
 /// Any error that a step of a program can return.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
@@ -10,12 +13,14 @@ pub type BoxError = Box<dyn StdError + Send + Sync>;
 /// It says which step failed and, for a keyed stream, at which record.
 pub struct Error(Box<Inner>);
 
-#[derive(Debug)]
 struct Inner {
     kind: ErrorKind,
     step: Step,
     input: Option<String>,
     key: Option<String>,
+    /// The key of the record that failed, for `merge`. It can differ from the text above, which
+    /// stays the same when the error goes through another pipeline.
+    at: Option<Box<dyn Any + Send + Sync>>,
     previous: Option<String>,
     source: Option<BoxError>,
 }
@@ -65,6 +70,7 @@ impl Error {
             step,
             input: None,
             key: None,
+            at: None,
             previous: None,
             source: None,
         }))
@@ -92,9 +98,21 @@ impl Error {
         Self::new(ErrorKind::TaskStopped, step)
     }
 
-    /// Sets the key unless the error already has one.
-    pub(crate) fn at_key(mut self, key: Option<String>) -> Self {
-        self.0.key = self.0.key.or(key);
+    /// Says which record failed. The text stays as it is if the error already has one.
+    pub(crate) fn at_key(mut self, key: &impl Key) -> Self {
+        self.0.key = self.0.key.or_else(|| key.describe());
+        self.0.at = Some(Box::new(key.clone()));
+        self
+    }
+
+    /// The key of the record that failed, if it is known and belongs to a stream with such keys.
+    pub(crate) fn at<K: Key>(&self) -> Option<&K> {
+        self.0.at.as_deref()?.downcast_ref()
+    }
+
+    /// For an error that moves to a stream with other keys: its own key means nothing there.
+    pub(crate) fn without_place(mut self) -> Self {
+        self.0.at = None;
         self
     }
 
@@ -176,7 +194,23 @@ impl fmt::Display for Error {
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        let Inner {
+            kind,
+            step,
+            input,
+            key,
+            at: _,
+            previous,
+            source,
+        } = &*self.0;
+        f.debug_struct("Error")
+            .field("kind", kind)
+            .field("step", step)
+            .field("input", input)
+            .field("key", key)
+            .field("previous", previous)
+            .field("source", source)
+            .finish()
     }
 }
 

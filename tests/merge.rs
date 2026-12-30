@@ -4,154 +4,273 @@ mod support;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
-use potok::{Error, ErrorKind};
+use potok::{Error, ErrorKind, EventResult};
 use proptest::prelude::*;
 use support::{TestRuntime, delayed};
 
 type Record = (u8, char, usize);
 
-/// What an input sends: a delay and an event, and whether it fails at its end.
-#[derive(Clone, Debug)]
-struct Script {
-    events: Vec<Event<u8, usize>>,
-    fails: bool,
+/// What an input sends, and also what a merge should give.
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    Record(Record),
+    Complete(u8),
+    /// The input that failed, and the time of the record if the step that failed knew it.
+    Failed(char, Option<u8>),
 }
 
-/// An ordered input. After some records it declares a time complete, which can be later than the
-/// time of the record.
-fn script(fails: impl Strategy<Value = bool>) -> impl Strategy<Value = Script> {
-    let complete = prop::option::weighted(0.3, 0_u8..4);
-    (prop::collection::vec((0_u8..3, complete), 0..12), fails).prop_map(|(steps, fails)| {
-        let mut time = 0;
-        let mut events = Vec::new();
-        for (position, (step, complete)) in steps.into_iter().enumerate() {
+/// An ordered input. Its signals can be later than the last record, equal, older or repeated. It
+/// ends, fails at a record, which can also be a late one, or fails without a record.
+fn input(name: char) -> impl Strategy<Value = Vec<Item>> {
+    let signal = prop::option::weighted(0.4, -2_i16..4);
+    let steps = prop::collection::vec((0_u8..3, prop::bool::weighted(0.8), signal), 0..12);
+    (steps, 0..5).prop_map(move |(steps, end)| {
+        // The earliest time that a record can still have.
+        // It starts at 3, so that every failure has a time after 0, where the model starts.
+        let mut time = 3;
+        let mut items = Vec::new();
+        for (position, (step, record, signal)) in steps.into_iter().enumerate() {
             time += step;
-            events.push(Event::Record(time, position));
-            if let Some(further) = complete {
-                events.push(Event::CompleteTo(time + further));
-                time += further + 1;
+            if record {
+                items.push(Item::Record((time, name, position)));
+            }
+            if let Some(distance) = signal {
+                let complete = time.saturating_add_signed(distance as i8);
+                items.push(Item::Complete(complete));
+                time = time.max(complete + 1);
             }
         }
-        Script { events, fails }
+        match end {
+            0 => items.push(Item::Failed(name, Some(time))),
+            // This one can be out of order, which is an error of its own.
+            1 => items.push(Item::Failed(name, Some(time - 2))),
+            2 => items.push(Item::Failed(name, None)),
+            _ => {}
+        }
+        items
     })
+}
+
+/// The complete result, computed without any waiting: every item gets its place, the items of both
+/// inputs are sorted by it, and everything after the first error is cut off.
+fn expected(left: &[Item], right: &[Item]) -> Vec<Item> {
+    let places = |items: &[Item]| {
+        // A signal comes after the records of its time.
+        let mut last = (0, false);
+        let mut placed = Vec::new();
+        for item in items {
+            let place = match item {
+                Item::Record((time, ..)) => (*time, false),
+                Item::Complete(time) => (*time, true),
+                Item::Failed(_, time) => last.max((time.unwrap_or(0), false)),
+            };
+            // This leaves out only signals that say nothing new. The records are in order.
+            if place >= last {
+                placed.push((place, item.clone()));
+                last = place;
+            }
+        }
+        placed
+    };
+    let mut all = places(left);
+    all.extend(places(right));
+    // It keeps the order of equal places, so the left input goes first.
+    all.sort_by_key(|(place, _)| *place);
+
+    let mut result = Vec::new();
+    for (_, item) in all {
+        if matches!(item, Item::Complete(_)) && result.contains(&item) {
+            continue;
+        }
+        let failed = matches!(item, Item::Failed(..));
+        result.push(item);
+        if failed {
+            break;
+        }
+    }
+    result
+}
+
+/// The input as a pipeline. An item goes in when its delay has passed.
+fn start(
+    runtime: &TestRuntime,
+    items: &[Item],
+    delays: &[u64],
+) -> Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin + Send> {
+    const FAILS: usize = usize::MAX;
+    let name = items.iter().find_map(|item| match item {
+        Item::Record((_, name, _)) | Item::Failed(name, _) => Some(*name),
+        Item::Complete(_) => None,
+    });
+    let name = name.unwrap_or('?');
+    let events = items.iter().map(move |item| match item {
+        Item::Record(record) => Ok(Event::Record(record.0, *record)),
+        Item::Complete(time) => Ok(Event::CompleteTo(*time)),
+        Item::Failed(_, Some(time)) => Ok(Event::Record(*time, (*time, name, FAILS))),
+        Item::Failed(_, None) => Err("connection lost"),
+    });
+    let events: Vec<_> = delays.iter().copied().cycle().zip(events).collect();
+    potok::try_from_events(delayed(runtime, events))
+        .try_map(|record| match record.2 {
+            FAILS => Err("broken record"),
+            _ => Ok(record),
+        })
+        .named(name)
+}
+
+fn read(
+    runtime: &TestRuntime,
+    pipeline: Pipeline<impl futures::Stream<Item = EventResult<u8, Record>> + Unpin>,
+) -> Vec<Item> {
+    let item = |event: EventResult<u8, Record>| match event {
+        Ok(Event::Record(time, record)) => {
+            assert_eq!(time, record.0, "a record keeps its key");
+            Item::Record(record)
+        }
+        Ok(Event::CompleteTo(time)) => Item::Complete(time),
+        Err(error) => {
+            let name = error.input().unwrap().chars().next().unwrap();
+            Item::Failed(name, error.key().map(|key| key.parse().unwrap()))
+        }
+    };
+    runtime.run(pipeline.into_events().map(item).collect())
 }
 
 fn delays() -> impl Strategy<Value = Vec<u64>> {
     prop::collection::vec(prop_oneof![Just(0), 0_u64..50], 13)
 }
 
-fn input(
-    runtime: &TestRuntime,
-    script: &Script,
-    delays: &[u64],
-    name: char,
-) -> Pipeline<impl futures::Stream<Item = potok::EventResult<u8, Record>> + Unpin + Send> {
-    // The failure is an item of its own after the last event, so it has a delay too.
-    let last = script.events.iter().map(|e| match e {
-        Event::Record(time, _) | Event::CompleteTo(time) => *time,
-    });
-    let failure = script
-        .fails
-        .then(|| Event::Record(last.max().unwrap_or(0) + 1, usize::MAX));
-    let events: Vec<_> = script.events.iter().copied().chain(failure).collect();
-    let delays = delays.iter().copied().cycle();
-    let events = delays.zip(events).collect::<Vec<_>>();
-    // The key of the failure must not be seen, so the failing step comes before the keys.
-    let events = delayed(runtime, events).map(move |event| match event {
-        Event::Record(_, usize::MAX) => Err("connection lost"),
-        Event::Record(time, position) => Ok(Event::Record(time, (time, name, position))),
-        Event::CompleteTo(time) => Ok(Event::CompleteTo(time)),
-    });
-    potok::try_from_events(events).named(name)
-}
-
-/// The results, and the input and kind of the error if there was one.
-fn read(
-    runtime: &TestRuntime,
-    pipeline: impl futures::Stream<Item = Result<Record, Error>>,
-) -> (Vec<Record>, Option<String>) {
-    runtime.run(async {
-        let mut results = Vec::new();
-        let mut pipeline = std::pin::pin!(pipeline);
-        while let Some(result) = pipeline.next().await {
-            match result {
-                Ok(record) => results.push(record),
-                Err(error) => {
-                    assert_eq!(error.kind(), ErrorKind::StepFailed);
-                    return (results, error.input().map(str::to_owned));
-                }
-            }
-        }
-        (results, None)
-    })
-}
-
-/// Everything from both inputs by time, the left one first when times are equal.
-fn sorted(left: &Script, right: &Script) -> Vec<Record> {
-    let records = |script: &Script, name| {
-        let events = script.events.clone().into_iter();
-        events.filter_map(move |event| match event {
-            Event::Record(time, position) => Some((time, name, position)),
-            Event::CompleteTo(_) => None,
-        })
-    };
-    let mut all: Vec<_> = records(left, 'l').chain(records(right, 'r')).collect();
-    all.sort_by_key(|record| record.0);
-    all
+/// Neither input has a time before it fails, so the first error that arrives is the one.
+fn both_fail_at_the_start(left: &[Item], right: &[Item]) -> bool {
+    [left, right]
+        .iter()
+        .all(|items| matches!(items[..], [Item::Failed(_, None)]))
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// Records, signals and errors, all of them, in one order whatever the delays.
     #[test]
-    fn every_record_comes_out_once_in_order_whatever_the_delays(
-        (left, right) in (script(Just(false)), script(Just(false))),
+    fn a_merge_gives_the_complete_expected_result(
+        (left, right) in (input('l'), input('r')),
         (slow, fast) in (delays(), delays()),
         seed: u64,
     ) {
+        prop_assume!(!both_fail_at_the_start(&left, &right));
         let rt = TestRuntime::new(seed);
-        let merged = input(&rt, &left, &slow, 'l').merge(input(&rt, &right, &fast, 'r'));
-        prop_assert_eq!(read(&rt, merged), (sorted(&left, &right), None));
+        let merged = start(&rt, &left, &slow).merge(start(&rt, &right, &fast));
+        prop_assert_eq!(read(&rt, merged), expected(&left, &right));
     }
 
+    /// The result is a valid input again: the check of its order accepts it, and an error keeps
+    /// its place, also on the way through `into_events`.
     #[test]
-    fn an_error_of_an_input_has_a_fixed_place(
-        (left, right) in (script(any::<bool>()), script(any::<bool>())),
-        (a, b, c, d) in (delays(), delays(), delays(), delays()),
-        seed: u64,
-    ) {
-        let rt = TestRuntime::new(seed);
-        let once = input(&rt, &left, &a, 'l').merge(input(&rt, &right, &b, 'r'));
-        let again = input(&rt, &left, &c, 'l').merge(input(&rt, &right, &d, 'r'));
-        let (records, error) = read(&rt, once);
-        let (records_again, error_again) = read(&rt, again);
-        prop_assert_eq!(&records, &records_again);
-        prop_assert_eq!(error.is_some(), left.fails || right.fails);
-        // If both inputs fail, either error may be the first one that is seen.
-        if !(left.fails && right.fails) {
-            prop_assert_eq!(error, error_again);
-        }
-        let all = sorted(&left, &right);
-        prop_assert_eq!(&records[..], &all[..records.len()], "nothing is missing in between");
-    }
-
-    /// The order check of the next pipeline accepts what a merge sends, including its signals.
-    #[test]
-    fn the_output_is_a_valid_input(
-        (a, b, c) in (script(Just(false)), script(Just(false)), script(Just(false))),
+    fn a_merge_can_be_merged_again(
+        (a, b, c) in (input('a'), input('b'), input('c')),
         (x, y, z) in (delays(), delays(), delays()),
         seed: u64,
     ) {
+        prop_assume!(!both_fail_at_the_start(&a, &b));
+        let two = expected(&a, &b);
+        prop_assume!(!both_fail_at_the_start(&two, &c));
         let rt = TestRuntime::new(seed);
-        let two = input(&rt, &a, &x, 'l').merge(input(&rt, &b, &y, 'r'));
-        let events = two.into_events().map(|event| event.unwrap());
-        let three = potok::from_events(events).merge(input(&rt, &c, &z, 'x'));
-        let (records, error) = read(&rt, three);
-        prop_assert_eq!(error, None);
-        let mut all = sorted(&a, &b);
-        let two = all.len();
-        all.extend(sorted(&Script { events: vec![], fails: false }, &c));
-        all[two..].iter_mut().for_each(|record| record.1 = 'x');
-        all.sort_by_key(|record| record.0);
-        prop_assert_eq!(records, all);
+        let merged = start(&rt, &a, &x).merge(start(&rt, &b, &y));
+        let merged = potok::try_from_events(merged.into_events());
+        let merged = merged.merge(start(&rt, &c, &z));
+        prop_assert_eq!(read(&rt, merged), expected(&two, &c));
+    }
+}
+
+/// Reads up to the error. Returns the records and the key of the one that failed.
+fn until_error<T>(
+    pipeline: Pipeline<impl futures::Stream<Item = EventResult<i32, T>> + Unpin>,
+) -> (Vec<T>, Option<String>) {
+    let mut results: Vec<_> = TestRuntime::new(0).run(pipeline.collect());
+    let error = results.pop().unwrap().err().expect("an error at the end");
+    let key = error.key().map(str::to_owned);
+    (results.into_iter().map(Result::unwrap).collect(), key)
+}
+
+fn numbers(
+    numbers: impl IntoIterator<Item = i32>,
+) -> Pipeline<impl futures::Stream<Item = EventResult<i32, i32>> + Unpin> {
+    stream::iter(numbers).keyed(|x| *x)
+}
+
+fn fails_at(limit: i32) -> impl Fn(i32) -> Result<i32, &'static str> + Send + 'static {
+    move |x| if x == limit { Err("bad") } else { Ok(x) }
+}
+
+#[test]
+fn the_records_before_a_failing_one_arrive_first() {
+    let failing = || numbers([1, 10]).try_map(fails_at(10));
+    let ten = Some("10".to_owned());
+
+    let merged = failing().merge(numbers([2, 5, 11]));
+    assert_eq!(until_error(merged), (vec![1, 2, 5], ten.clone()));
+    let merged = numbers([2, 5, 11]).merge(failing());
+    assert_eq!(until_error(merged), (vec![1, 2, 5], ten.clone()));
+
+    // For equal keys the left input goes first, also if it is the one that fails.
+    let merged = numbers([10, 10, 11]).merge(failing());
+    assert_eq!(until_error(merged), (vec![1, 10, 10], ten.clone()));
+    let merged = failing().merge(numbers([10, 10, 11]));
+    assert_eq!(until_error(merged), (vec![1], ten.clone()));
+
+    // Other steps on the way do not change the place.
+    let graph = numbers([1, 10]).graph(|x| x.try_map(fails_at(10)).combine_latest(x));
+    let steps = graph.map(|(x, _)| x).filter(|_| true).named("hall");
+    let merged = steps.merge(numbers([2, 5, 11]));
+    assert_eq!(until_error(merged), (vec![1, 2, 5], ten));
+}
+
+/// The number 90 was a key of the first kind. In the merge it would be a time far in the future.
+#[test]
+fn a_new_key_takes_the_old_place_from_an_error() {
+    let left = numbers([10, 90]).try_map(fails_at(90)).keyed(|x| x / 10);
+    let merged = left.merge(numbers([0, 1, 2, 3]));
+    assert_eq!(until_error(merged), (vec![0, 10], Some("90".to_owned())));
+
+    // An error of the other input of `with_latest_from` has a time of that input.
+    let other = numbers([10, 90]).try_map(fails_at(90));
+    let left = numbers([1, 2, 3]).with_latest_from(other).map(|(x, _)| x);
+    let merged = left.merge(numbers([0, 1, 2, 3]));
+    assert_eq!(until_error(merged), (vec![0, 1], Some("90".to_owned())));
+
+    // An error that a function brings along from another pipeline fails at the record at hand.
+    let mut foreign = Some(until_failed(numbers([90]).try_map(fails_at(90))));
+    let left = numbers([1, 2]).try_map(move |x| match x {
+        2 => Err(foreign.take().unwrap()),
+        x => Ok(x),
+    });
+    let merged = left.merge(numbers([0, 1, 2, 3]));
+    assert_eq!(until_error(merged), (vec![0, 1, 1], Some("90".to_owned())));
+}
+
+fn until_failed(
+    pipeline: Pipeline<impl futures::Stream<Item = EventResult<i32, i32>> + Unpin>,
+) -> Error {
+    TestRuntime::new(0).run(pipeline.sink(drop)).unwrap_err()
+}
+
+#[test]
+fn every_signal_goes_on_whatever_the_delay() {
+    use Event::{CompleteTo, Record};
+    for delay in [0, 1] {
+        for swap in [false, true] {
+            let rt = TestRuntime::new(0);
+            let signals = delayed(&rt, [(0, CompleteTo(3)), (delay, CompleteTo(5))]);
+            let signals = potok::from_events(signals);
+            let record = potok::from_events(stream::iter([Record(4, 'r')]));
+            let events: Vec<_> = if swap {
+                rt.run(record.merge(signals).into_events().try_collect())
+            } else {
+                rt.run(signals.merge(record).into_events().try_collect())
+            }
+            .unwrap();
+            assert_eq!(events, [CompleteTo(3), Record(4, 'r'), CompleteTo(5)]);
+        }
     }
 }
 

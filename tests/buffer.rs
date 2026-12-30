@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::ErrorKind;
 use potok::prelude::*;
@@ -135,6 +136,28 @@ fn a_task_that_stops_early_does_not_look_like_the_end() {
         (error.step().operator, error.step().location.line()),
         ("buffer", line)
     );
+}
+
+/// Each read is dropped unless it has a record at once, also when it has just taken one out.
+#[test]
+fn a_cancelled_read_loses_nothing() {
+    for capacity in [1, 3] {
+        let rt = TestRuntime::new(2);
+        let numbers = stream::iter(0..50).pipeline();
+        let mut numbers = numbers.buffer_on(capacity, rt.clone());
+        let mut seen = Vec::new();
+        let mut cancelled = 0;
+        loop {
+            match numbers.try_next().now_or_never() {
+                Some(Ok(Some(x))) => seen.push(x),
+                Some(end) => break assert_eq!(end.unwrap(), None),
+                None => cancelled += 1,
+            }
+            rt.settle();
+        }
+        assert!(seen.into_iter().eq(0..50));
+        assert!(cancelled > 10);
+    }
 }
 
 /// The step after the buffer is busy for 1 second. Without the buffer this would take 6 seconds.

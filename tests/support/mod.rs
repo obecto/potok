@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -97,6 +98,14 @@ impl TestRuntime {
         self.0.lock().unwrap().tasks.len()
     }
 
+    /// Polls one task. Returns how many are left.
+    pub fn step(&self) -> usize {
+        if let Some(index) = self.pick(&self.woken_tasks()) {
+            self.poll_task(index);
+        }
+        self.0.lock().unwrap().tasks.len()
+    }
+
     fn woken_tasks(&self) -> Vec<usize> {
         let state = self.0.lock().unwrap();
         let woken = |index: &usize| state.tasks[*index].woken.0.load(Ordering::SeqCst);
@@ -179,6 +188,23 @@ impl Future for Sleep {
         }
         state.sleepers.push((self.until, cx.waker().clone()));
         Poll::Pending
+    }
+}
+
+/// Fails if `test` takes longer than ten seconds. It runs on a thread of its own, so this also works
+/// for a test that never lets its runtime go on.
+pub fn within_limit(test: impl FnOnce() + Send + 'static) {
+    let (done, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match wait.recv_timeout(Duration::from_secs(10)) {
+        Err(RecvTimeoutError::Timeout) => panic!("the test does not come to an end"),
+        // After a panic the channel is closed, and the panic goes on here.
+        _ => thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
     }
 }
 

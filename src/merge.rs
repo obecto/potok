@@ -1,5 +1,5 @@
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -7,23 +7,35 @@ use futures_util::StreamExt;
 use crate::Error;
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
+use crate::turn::Turn;
 
+/// Merges two ordered inputs by the [`Place`] of their items. An item goes on when nothing with an
+/// earlier place can come from the other input, so the result does not depend on their speed.
 pub(crate) struct Merge<L, R, K, T> {
     left: Side<L, K, T>,
     right: Side<R, K, T>,
     /// The last `CompleteTo` that was sent on.
     complete: Option<K>,
+    turn: Turn,
 }
 
-/// One input, with what is known about the records that it can still send.
+/// The place of an item in time. A signal comes after the records with the same key.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Place<K>(K, Kind);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Record,
+    Signal,
+}
+
+/// One input. The places of its items never go back.
 struct Side<S, K, T> {
     source: Fused<S>,
-    /// The next record, or the error at which the input ended.
-    head: Option<Result<(K, T), Error>>,
-    /// The key of the last record that was read, also if it is still in `head`.
-    last: Option<K>,
-    /// The last `CompleteTo`.
-    complete: Option<K>,
+    /// The next item to go on.
+    head: Option<EventResult<K, T>>,
+    /// The place of the last item that was read, also if it is still in `head`.
+    place: Option<Place<K>>,
     ended: bool,
 }
 
@@ -36,69 +48,58 @@ where
         Self {
             source,
             head: None,
-            last: None,
-            complete: None,
+            place: None,
             ended: false,
         }
     }
 
-    /// Reads until there is a record, an error or the end, or until the input has nothing ready.
-    fn fill(&mut self, cx: &mut Context<'_>) {
+    /// Reads the next item, unless there is one already or the input has nothing ready.
+    ///
+    /// Leaves out a signal that is older than the last item or repeats it, as it says nothing new.
+    fn fill(&mut self, turn: &mut Turn, cx: &mut Context<'_>) -> Poll<()> {
         while self.head.is_none() && !self.ended {
-            match self.source.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(Event::Record(key, value)))) => {
-                    self.last = Some(key.clone());
-                    self.head = Some(Ok((key, value)));
+            let Poll::Ready(item) = self.source.poll_next_unpin(cx) else {
+                return Poll::Ready(());
+            };
+            let place = match &item {
+                None => {
+                    self.ended = true;
+                    return Poll::Ready(());
                 }
-                Poll::Ready(Some(Ok(Event::CompleteTo(key)))) => {
-                    self.complete = self.complete.take().max(Some(key));
+                Some(Ok(Event::Record(key, _))) => Some(Place(key.clone(), Kind::Record)),
+                Some(Ok(Event::CompleteTo(key))) => {
+                    let place = Some(Place(key.clone(), Kind::Signal));
+                    if place <= self.place {
+                        ready!(turn.poll_go_on(cx));
+                        continue;
+                    }
+                    place
                 }
-                Poll::Ready(Some(Err(error))) => self.head = Some(Err(error)),
-                Poll::Ready(None) => self.ended = true,
-                Poll::Pending => return,
-            }
+                Some(Err(error)) => self.place_of(error),
+            };
+            self.place = place;
+            self.head = item;
         }
+        Poll::Ready(())
     }
 
-    /// No record below `key` can still come out of this input. The record in `head` counts as one
-    /// that can.
-    fn none_before(&self, key: &K) -> bool {
-        self.finished()
-            || self.last.as_ref().is_some_and(|last| last >= key)
-            || self
-                .complete
-                .as_ref()
-                .is_some_and(|complete| complete >= key)
-    }
-
-    /// The same for `key` itself and everything below it.
-    fn none_up_to(&self, key: &K) -> bool {
-        self.finished()
-            || self.last.as_ref().is_some_and(|last| last > key)
-            || self
-                .complete
-                .as_ref()
-                .is_some_and(|complete| complete >= key)
+    /// An error stands where the record that failed would stand. Without a known record it comes
+    /// directly after the last item.
+    fn place_of(&self, error: &Error) -> Option<Place<K>> {
+        let record = error.at::<K>().map(|key| Place(key.clone(), Kind::Record));
+        record.max(self.place.clone())
     }
 
     fn finished(&self) -> bool {
         self.ended && self.head.is_none()
     }
 
-    fn next_key(&self) -> Option<&K> {
+    /// Whether the next item is a signal for a time that is complete already.
+    fn repeats(&self, complete: &Option<K>) -> bool {
         match &self.head {
-            Some(Ok((key, _))) => Some(key),
-            _ => None,
+            Some(Ok(Event::CompleteTo(key))) => Some(key) <= complete.as_ref(),
+            _ => false,
         }
-    }
-
-    fn failed(&self) -> bool {
-        matches!(self.head, Some(Err(_)))
-    }
-
-    fn send(&mut self) -> Poll<Option<EventResult<K, T>>> {
-        let head = self.head.take();
-        Poll::Ready(head.map(|head| head.map(|(key, value)| Event::Record(key, value))))
     }
 }
 
@@ -113,43 +114,40 @@ where
             left: Side::new(left),
             right: Side::new(right),
             complete: None,
+            turn: Turn::default(),
         }
     }
 
-    /// The latest time that is complete in both inputs, if it has not been sent on yet.
-    fn newly_complete(&self) -> Option<K> {
-        let signals = [&self.left.complete, &self.right.complete]
-            .into_iter()
-            .flatten();
-        signals
-            .filter(|key| self.left.none_up_to(key) && self.right.none_up_to(key))
-            .max()
-            .filter(|key| self.complete.as_ref() < Some(key))
-            .cloned()
-    }
-
-    /// The left input ended with an error, and no record of the right one belongs before it.
+    /// Reads the next item of each input that has one, without a signal that was sent already.
     ///
-    /// A record of the right input could go on only with a key below the last one of the left, or
-    /// up to the last `CompleteTo` of the left.
-    fn left_error_is_next(&self) -> bool {
-        self.left.failed()
-            && self
-                .left
-                .last
-                .as_ref()
-                .is_none_or(|key| self.right.none_before(key))
-            && self
-                .left
-                .complete
-                .as_ref()
-                .is_none_or(|key| self.right.none_up_to(key))
+    /// This drops at most one signal of each input, because the next one of that input is later.
+    fn fill(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            ready!(self.left.fill(&mut self.turn, cx));
+            ready!(self.right.fill(&mut self.turn, cx));
+            if self.left.repeats(&self.complete) {
+                self.left.head = None;
+            } else if self.right.repeats(&self.complete) {
+                self.right.head = None;
+            } else {
+                return Poll::Ready(());
+            }
+        }
     }
 
-    /// The same for the right input. Here a record of the left one with an equal key goes first.
-    fn right_error_is_next(&self) -> bool {
-        let known = self.right.last.as_ref().max(self.right.complete.as_ref());
-        self.right.failed() && known.is_none_or(|key| self.left.none_up_to(key))
+    /// For equal places the left input goes first, so it does not have to wait for the right one
+    /// to go further.
+    fn left_is_next(&self) -> bool {
+        self.left.head.is_some() && (self.right.finished() || self.left.place <= self.right.place)
+    }
+
+    /// The right input has to wait until the left one is past its place. An input that fails
+    /// before it sent anything has no place and does not wait.
+    fn right_is_next(&self) -> bool {
+        self.right.head.is_some()
+            && (self.left.finished()
+                || self.right.place < self.left.place
+                || self.right.place.is_none())
     }
 }
 
@@ -165,37 +163,19 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        this.left.fill(cx);
-        this.right.fill(cx);
-
-        // Every record that is still to come has a later key, so the signal goes first.
-        if let Some(key) = this.newly_complete() {
-            this.complete = Some(key.clone());
-            return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
-        }
-        if this
-            .left
-            .next_key()
-            .is_some_and(|key| this.right.none_before(key))
-        {
-            return this.left.send();
-        }
-        if this
-            .right
-            .next_key()
-            .is_some_and(|key| this.left.none_up_to(key))
-        {
-            return this.right.send();
-        }
-        if this.left_error_is_next() {
-            return this.left.send();
-        }
-        if this.right_error_is_next() {
-            return this.right.send();
-        }
-        if this.left.finished() && this.right.finished() {
+        ready!(this.fill(cx));
+        let item = if this.left_is_next() {
+            this.left.head.take()
+        } else if this.right_is_next() {
+            this.right.head.take()
+        } else if this.left.finished() && this.right.finished() {
             return Poll::Ready(None);
+        } else {
+            return Poll::Pending;
+        };
+        if let Some(Ok(Event::CompleteTo(key))) = &item {
+            this.complete = Some(key.clone());
         }
-        Poll::Pending
+        Poll::Ready(item)
     }
 }

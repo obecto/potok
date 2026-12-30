@@ -1,7 +1,7 @@
 //! Branches that split and meet again.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -92,6 +92,15 @@ fn only_a_second_use_clones() {
     collect(source().graph(|r| r.filter(|_| true).map(|x| x).map(|_| ()))).unwrap();
     assert_eq!(clones.load(Ordering::SeqCst), 0, "a line moves its records");
 
+    // A step that remembers a record copies it only for a result.
+    fn none(r: Handle<'_, Counted>) -> Handle<'_, i32> {
+        r.map(|_| 1).filter(|_| false)
+    }
+    collect(source().graph(|r| r.map(|r| r).combine_latest(none(r)))).unwrap();
+    assert_eq!(clones.swap(0, Ordering::SeqCst), 1, "the second use");
+    collect(source().graph(|r| none(r).with_latest_from(r.map(|r| r)))).unwrap();
+    assert_eq!(clones.swap(0, Ordering::SeqCst), 1, "the second use");
+
     collect(source().graph(|r| r.map(|_| 1).combine_latest(r.map(|_| 2)))).unwrap();
     assert_eq!(
         clones.load(Ordering::SeqCst),
@@ -152,18 +161,92 @@ fn a_branch_that_leaves_a_record_out_keeps_its_earlier_value() {
 }
 
 #[test]
-fn only_the_chosen_branch_leads_to_a_result() {
-    let numbers = || stream::iter([1, 2, 3]).pipeline();
-    let odd = |emit_on| {
-        collect(numbers().graph(|n| n.filter(|x| x % 2 == 1).combine_latest_on(n, emit_on)))
-            .unwrap()
-    };
-    assert_eq!(odd(EmitOn::Left), [(1, 1), (3, 3)]);
-    assert_eq!(odd(EmitOn::Right), [(1, 1), (1, 2), (3, 3)]);
+fn only_the_main_branch_of_with_latest_from_leads_to_a_result() {
+    let numbers = || stream::iter([1, 2, 3, 4]).pipeline();
+    let pairs = numbers().graph(|n| n.filter(|x| x % 2 == 0).with_latest_from(n));
+    assert_eq!(collect(pairs).unwrap(), [(2, 2), (4, 4)]);
+    // The first record comes before the first value of the other branch.
+    let pairs = numbers().graph(|n| n.with_latest_from(n.filter(|x| x % 2 == 0)));
+    assert_eq!(collect(pairs).unwrap(), [(2, 2), (3, 2), (4, 4)]);
 }
 
 #[test]
-#[should_panic(expected = "went through different `flatten` steps")]
+#[should_panic(expected = "`with_latest_from` joins branches that went through different")]
+fn a_main_branch_with_a_different_number_of_records_cannot_meet() {
+    let source = stream::iter([vec![1, 2]]).pipeline();
+    let _ = source.graph(|r| r.flatten().with_latest_from(r.map(|x| x.len())));
+}
+
+/// Writes down what happens in which order: every answer of an iterator and every item that
+/// reaches the next step.
+fn log_of_flatten(
+    records: &[Vec<Option<i32>>],
+    in_graph: bool,
+) -> Vec<(&'static str, Option<i32>)> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let answers = log.clone();
+    let records = stream::iter(records.to_vec()).map(move |answer| {
+        let mut answer = answer.into_iter();
+        let log = answers.clone();
+        // It can go on after it said that it has ended. After its last answer it has.
+        std::iter::from_fn(move || {
+            let item = answer.next().flatten();
+            log.lock().unwrap().push(("asked", item));
+            item
+        })
+    });
+    let seen = log.clone();
+    let step = move |x: i32| {
+        seen.lock().unwrap().push(("next step", Some(x)));
+        x
+    };
+    let items = if in_graph {
+        // The records of a graph must be `Clone`, and these iterators are not.
+        let records = records
+            .pipeline()
+            .map(|items| Arc::new(Mutex::new(Some(items))));
+        collect(records.graph(|r| {
+            r.map(|items| items.lock().unwrap().take().unwrap())
+                .flatten()
+                .map(step)
+        }))
+    } else {
+        collect(records.pipeline().flatten().map(step))
+    };
+    let mut log = std::mem::take(&mut *log.lock().unwrap());
+    log.extend(items.unwrap().into_iter().map(|x| ("result", Some(x))));
+    log
+}
+
+/// Asking such an iterator again after its end gives another item.
+#[test]
+fn flatten_in_a_graph_stops_at_the_first_end() {
+    assert_eq!(
+        log_of_flatten(&[vec![None, Some(42)]], true),
+        [("asked", None)]
+    );
+}
+
+/// The iterator looks at a counter that a later step moves.
+#[test]
+fn flatten_in_a_graph_asks_for_an_item_after_the_one_before_is_done() {
+    let done = Arc::new(AtomicUsize::new(0));
+    let (limit, counter) = (done.clone(), done);
+    let items = move || {
+        let limit = limit.clone();
+        (0..2).take_while(move |x| *x == limit.load(Ordering::SeqCst))
+    };
+    let numbers = stream::iter([()]).pipeline().graph(|r| {
+        r.map(move |()| items()).flatten().map(move |x| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            x
+        })
+    });
+    assert_eq!(collect(numbers).unwrap(), [0, 1]);
+}
+
+#[test]
+#[should_panic(expected = "`combine_latest` joins branches that went through different")]
 fn branches_with_a_different_number_of_records_cannot_meet() {
     let source = stream::iter([vec![1, 2]]).pipeline();
     let _ = source.graph(|r| r.flatten().combine_latest(r.map(|x| x.len())));
@@ -176,6 +259,7 @@ enum Node {
     Keep(usize, i64),
     Sum(usize),
     Join(usize, usize),
+    Follow(usize, usize),
 }
 
 fn node() -> impl Strategy<Value = Node> {
@@ -184,6 +268,7 @@ fn node() -> impl Strategy<Value = Node> {
         (any::<usize>(), 1_i64..4).prop_map(|(at, by)| Node::Keep(at, by)),
         any::<usize>().prop_map(Node::Sum),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Join(a, b)),
+        (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Follow(a, b)),
     ]
 }
 
@@ -209,6 +294,9 @@ fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
             Node::Join(a, b) => at(a)
                 .combine_latest(at(b))
                 .map(|((a, i), (b, j))| ((a * 7 + b) % 1000, i.max(j))),
+            Node::Follow(a, b) => at(a)
+                .with_latest_from(at(b))
+                .map(|((a, i), (b, j))| ((a * 7 + b) % 1000, i.max(j))),
         };
         handles.push(next);
     }
@@ -232,12 +320,12 @@ fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
                     sums[count] = sums[count].wrapping_add(x) % 1000;
                     (sums[count], r)
                 }),
-                Node::Join(a, b) => {
+                Node::Join(a, b) | Node::Follow(a, b) => {
                     let (a, b) = (a % count, b % count);
+                    let either = matches!(node, Node::Join(..));
+                    let due = new[a].is_some() || either && new[b].is_some();
                     match (latest[a], latest[b]) {
-                        (Some((x, i)), Some((y, j))) if new[a].is_some() || new[b].is_some() => {
-                            Some(((x * 7 + y) % 1000, i.max(j)))
-                        }
+                        (Some((x, i)), Some((y, j))) if due => Some(((x * 7 + y) % 1000, i.max(j))),
                         _ => None,
                     }
                 }
@@ -259,6 +347,14 @@ proptest! {
         let records: Vec<Value> = input.iter().copied().zip(0..).collect();
         let result = stream::iter(records).pipeline().graph(|n| build(n, &nodes));
         prop_assert_eq!(collect(result).unwrap(), expected(&input, &nodes));
+    }
+
+    /// Not only the same items, but in the same order with the calls of the iterators.
+    #[test]
+    fn flatten_does_the_same_in_a_graph(
+        records in vec(vec(any::<Option<i32>>(), 0..6), 0..6),
+    ) {
+        prop_assert_eq!(log_of_flatten(&records, true), log_of_flatten(&records, false));
     }
 
     /// Branches after one or two `flatten` steps see each item as a record of its own.

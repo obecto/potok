@@ -5,13 +5,13 @@ use futures_core::Stream;
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::buffer::Buffer;
-use crate::combine::CombineLatest;
+use crate::combine::{CombineLatest, WithLatestFrom};
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::graph::{Graph, Handle};
-use crate::latest::EmitOn;
 use crate::merge::Merge;
 use crate::runtime::Runtime;
+use crate::turn::Turn;
 
 /// A stream with the operators of potok.
 ///
@@ -40,6 +40,7 @@ use crate::runtime::Runtime;
 #[must_use = "a pipeline does nothing until it is read"]
 pub struct Pipeline<S> {
     events: Fused<S>,
+    turn: Turn,
 }
 
 /// Turns any [`futures::Stream`](Stream) into the input of a pipeline.
@@ -93,7 +94,9 @@ where
 
 /// Like [`from_events`], for an input that can fail. The first error ends the stream.
 ///
-/// This is also the way back from [`Pipeline::into_events`]: an error of potok stays as it is.
+/// This is also the way back from [`Pipeline::into_events`]: an error of potok stays as it is, with
+/// the key of the record that failed. If you change the keys in between, use [`Pipeline::keyed`]
+/// for that.
 #[track_caller]
 pub fn try_from_events<S, K, T, E>(
     events: S,
@@ -112,6 +115,7 @@ impl<S> Pipeline<S> {
     pub(crate) fn new(source: S) -> Self {
         Self {
             events: Fused::new(source),
+            turn: Turn::default(),
         }
     }
 }
@@ -214,6 +218,7 @@ where
         Pipeline::new(Flatten {
             source: self.events,
             items: None,
+            turn: Turn::default(),
         })
     }
 
@@ -276,7 +281,8 @@ where
 
     /// The latest value of both streams, each time one of them has a new one.
     ///
-    /// It responds to the order of arrival, so the result has no keys.
+    /// It responds to the order of arrival, so the result has no keys. It remembers both values and
+    /// makes a copy of them for each result.
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -299,22 +305,43 @@ where
         T: Clone,
         U: Clone,
     {
-        self.combine_latest_on(other, EmitOn::Any)
+        Pipeline::new(CombineLatest::new(self, other))
     }
 
-    /// Like [`combine_latest`](Self::combine_latest), but only the chosen streams lead to a
-    /// result.
-    pub fn combine_latest_on<R, K2, U>(
+    /// Each record of this stream with the latest value of the other one.
+    ///
+    /// A new value of the other stream gives no result of its own. The records of this stream that
+    /// come before its first value are skipped.
+    ///
+    /// The result keeps the keys and the `CompleteTo` signals of this stream. Which value is the
+    /// latest one depends on the order of arrival. The result ends with this stream, or when the
+    /// other one ends without a value.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let limit = futures::stream::iter([25]).pipeline();
+    /// let celsius = futures::stream::iter([24, 26]).pipeline();
+    /// let above = celsius.with_latest_from(limit).filter(|(celsius, limit)| celsius > limit);
+    /// assert_eq!(above.try_collect::<Vec<_>>().await?, [(26, 25)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// Together with [`combine_latest`](Self::combine_latest) it covers every choice of streams
+    /// that lead to a result: `a.combine_latest(b).with_latest_from(c)` gives one for each new `a`
+    /// or `b`, but not for `c`.
+    pub fn with_latest_from<R, K2, U>(
         self,
         other: Pipeline<R>,
-        emit_on: EmitOn,
-    ) -> Pipeline<impl Stream<Item = EventResult<Unkeyed, (T, U)>> + Unpin>
+    ) -> Pipeline<impl Stream<Item = EventResult<K, (T, U)>> + Unpin>
     where
         R: Stream<Item = EventResult<K2, U>> + Unpin,
-        T: Clone,
         U: Clone,
     {
-        Pipeline::new(CombineLatest::new(self, other, emit_on))
+        Pipeline::new(WithLatestFrom::new(self.events, other))
     }
 
     /// The records of both streams in the order in which they arrive.
@@ -328,8 +355,14 @@ where
     where
         R: Stream<Item = EventResult<K2, T>> + Unpin,
     {
-        let records = futures_util::stream::select(self, other);
-        Pipeline::new(records.map_ok(|value| Event::Record(Unkeyed, value)))
+        let mut records =
+            futures_util::stream::select(self, other).map_ok(|value| Event::Record(Unkeyed, value));
+        let mut turn = Turn::default();
+        Pipeline::new(futures_util::stream::poll_fn(move |cx| {
+            // The task that fills the quiet input may need this thread.
+            ready!(turn.poll_go_on(cx));
+            records.poll_next_unpin(cx)
+        }))
     }
 
     /// Names the time of each record.
@@ -344,7 +377,9 @@ where
         self,
         mut key: impl FnMut(&T) -> K2,
     ) -> Pipeline<impl Stream<Item = EventResult<K2, T>> + Unpin> {
-        let records = self.map_ok(move |value| Event::Record(key(&value), value));
+        let records = self
+            .map_ok(move |value| Event::Record(key(&value), value))
+            .map_err(Error::without_place);
         Pipeline::new(InOrder::new(Fused::new(records), Step::here("keyed")))
     }
 
@@ -434,7 +469,8 @@ where
 
     /// Runs the pipeline and gives each result to a function.
     ///
-    /// It completes when the stream ends, and returns the error if there was one.
+    /// It completes when the stream ends, and returns the error if there was one. If the stream
+    /// always has a result ready, it still lets other tasks run now and then.
     ///
     /// ```
     /// use potok::prelude::*;
@@ -448,8 +484,10 @@ where
     /// # }).unwrap();
     /// ```
     pub async fn sink(mut self, mut f: impl FnMut(T)) -> Result<(), Error> {
+        let mut turn = Turn::default();
         while let Some(value) = self.try_next().await? {
             f(value);
+            turn.go_on().await;
         }
         Ok(())
     }
@@ -469,6 +507,7 @@ where
         Pipeline::new(Each {
             source: self.events,
             f,
+            turn: Turn::default(),
         })
     }
 }
@@ -485,8 +524,10 @@ where
     /// one can come from the other input, so a quiet input holds the other one back. It should
     /// send [`Event::CompleteTo`] now and then, see [`from_events`].
     ///
-    /// An error of one input also takes its place by time: the records of the other input that
-    /// come before it are delivered first.
+    /// A signal and an error take their place by time as well. If a step failed at a record, the
+    /// error comes where that record would, after the earlier records of the other input. An error
+    /// that belongs to no record, such as a lost connection, comes directly after the last item of
+    /// its input.
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -521,7 +562,10 @@ where
         loop {
             return Poll::Ready(match ready!(self.events.poll_next_unpin(cx)) {
                 Some(Ok(Event::Record(_, value))) => Some(Ok(value)),
-                Some(Ok(Event::CompleteTo(_))) => continue,
+                Some(Ok(Event::CompleteTo(_))) => {
+                    ready!(self.turn.poll_go_on(cx));
+                    continue;
+                }
                 Some(Err(error)) => Some(Err(error)),
                 None => None,
             });
@@ -574,6 +618,7 @@ where
 struct Each<S, F> {
     source: Fused<S>,
     f: F,
+    turn: Turn,
 }
 
 impl<S: Unpin, F> Unpin for Each<S, F> {}
@@ -591,8 +636,11 @@ where
             return Poll::Ready(match ready!(self.source.poll_next_unpin(cx)) {
                 Some(Ok(Event::Record(key, value))) => match (self.f)(value) {
                     Ok(Some(value)) => Some(Ok(Event::Record(key, value))),
-                    Ok(None) => continue,
-                    Err(error) => Some(Err(error.at_key(key.describe()))),
+                    Ok(None) => {
+                        ready!(self.turn.poll_go_on(cx));
+                        continue;
+                    }
+                    Err(error) => Some(Err(error.at_key(&key))),
                 },
                 Some(Ok(Event::CompleteTo(key))) => Some(Ok(Event::CompleteTo(key))),
                 Some(Err(error)) => Some(Err(error)),
@@ -605,6 +653,7 @@ where
 struct Flatten<S, K, T: IntoIterator> {
     source: Fused<S>,
     items: Option<(K, T::IntoIter)>,
+    turn: Turn,
 }
 
 impl<S: Unpin, K, T: IntoIterator> Unpin for Flatten<S, K, T> {}
@@ -624,6 +673,7 @@ where
                     return Poll::Ready(Some(Ok(Event::Record(key.clone(), item))));
                 }
                 self.items = None;
+                ready!(self.turn.poll_go_on(cx));
             }
             match ready!(self.source.poll_next_unpin(cx)) {
                 Some(Ok(Event::Record(key, value))) => self.items = Some((key, value.into_iter())),
@@ -690,7 +740,7 @@ where
             }
         };
         let limit = limit.as_ref().and_then(Key::describe);
-        let error = Error::out_of_order(kind, this.step, limit).at_key(key.describe());
+        let error = Error::out_of_order(kind, this.step, limit).at_key(key);
         Poll::Ready(Some(Err(error)))
     }
 }

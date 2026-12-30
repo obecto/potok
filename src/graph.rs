@@ -1,25 +1,26 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::iter::Peekable;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
 
+use crate::combine::Latest;
 use crate::error::{BoxError, Error, Step};
 use crate::event::{Event, EventResult, Key};
-use crate::latest::{EmitOn, Latest};
 use crate::pipeline::Fused;
+use crate::turn::Turn;
 
 /// One point in a [`graph`](crate::Pipeline::graph): the input, or the result of a step.
 ///
 /// A handle can be used as often as needed. It is `Copy`, whatever the type of the records is.
 ///
 /// The records themselves must be `Clone + Send + 'static`. Each use of a handle gets its own
-/// record: the last one gets the original and the others get a clone, so a handle that is used
-/// once never clones. For records that are large, or cannot be cloned, put `.map(Arc::new)` before
-/// the graph.
+/// record: the last one gets the original and the others get a clone, so handing on the record of a
+/// handle that is used once makes no copy. A step that remembers records makes copies of its own,
+/// and says so in its description. For records that are large, or cannot be cloned, put
+/// `.map(Arc::new)` before the graph.
 ///
 /// A handle belongs to the closure that received it and cannot leave it:
 ///
@@ -111,21 +112,22 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
         let mut program = self.graph.0.borrow_mut();
         let node = program.nodes.len();
         let output = program.connect::<T, T::Item>(input);
-        let mut items: Option<Peekable<T::IntoIter>> = None;
+        let mut items: Option<T::IntoIter> = None;
         program.nodes.push(Box::new(move |slots| {
             if let Some(value) = slots.take::<T>(input) {
-                items = Some(value.into_iter().peekable());
+                items = Some(value.into_iter());
             } else if slots.resume != Some(node) {
                 slots.put::<T::Item>(output, None);
                 return Ok(());
             }
             let item = items.as_mut().and_then(Iterator::next);
-            slots.put(output, item);
-            if items.as_mut().is_some_and(|items| items.peek().is_some()) {
+            // The next item is not asked for before this one has gone through the graph.
+            if item.is_some() {
                 slots.unfinished.push(node);
             } else {
                 items = None;
             }
+            slots.put(output, item);
             Ok(())
         }));
         self.at(output, Some(node))
@@ -137,7 +139,8 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// never combines the new value of one with the old value of the other.
     ///
     /// If one branch leaves the record out, for example with `filter`, its latest value is the one
-    /// from an earlier record.
+    /// from an earlier record. The step remembers both values and makes a copy of them for each
+    /// result.
     ///
     /// # Panics
     ///
@@ -149,33 +152,64 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     where
         U: Clone + Send + 'static,
     {
-        self.combine_latest_on(other, EmitOn::Any)
+        let mut latest = Latest::new();
+        self.join("combine_latest", other, move |left, right| {
+            latest.update(left, right)
+        })
     }
 
-    /// Like [`combine_latest`](Self::combine_latest), but only the chosen branches lead to a
-    /// result.
+    /// Each record of this branch with the latest value of the other one.
+    ///
+    /// Both branches handle a record before they meet, so a value that the other branch has for
+    /// the same record is already the latest one. If it leaves the record out, the value is the one
+    /// from an earlier record. The step remembers it and makes a copy for each result.
+    ///
+    /// A new value of the other branch alone gives no result. Records that come before its first
+    /// value are skipped.
     ///
     /// # Panics
     ///
-    /// The same as `combine_latest`.
+    /// When the branches went through different [`flatten`](Self::flatten) steps, as in
+    /// [`combine_latest`](Self::combine_latest).
     #[track_caller]
-    pub fn combine_latest_on<U>(self, other: Handle<'g, U>, emit_on: EmitOn) -> Handle<'g, (T, U)>
+    pub fn with_latest_from<U>(self, other: Handle<'g, U>) -> Handle<'g, (T, U)>
     where
         U: Clone + Send + 'static,
     {
+        let mut latest = None;
+        self.join("with_latest_from", other, move |main, other| {
+            if other.is_some() {
+                latest = other;
+            }
+            let main = main?;
+            latest.clone().map(|latest| (main, latest))
+        })
+    }
+
+    /// The common form of the steps where two branches meet.
+    #[track_caller]
+    fn join<U, V>(
+        self,
+        operator: &str,
+        other: Handle<'g, U>,
+        mut f: impl FnMut(Option<T>, Option<U>) -> Option<V> + Send + 'static,
+    ) -> Handle<'g, V>
+    where
+        U: Clone + Send + 'static,
+        V: Send + 'static,
+    {
         assert!(
             self.items_of == other.items_of,
-            "`combine_latest` joins branches that went through different `flatten` steps; \
+            "`{operator}` joins branches that went through different `flatten` steps; \
              flatten before the branches split or after they meet"
         );
         let (left, right) = (self.slot, other.slot);
         let mut program = self.graph.0.borrow_mut();
         program.slots.add_use::<U>(right);
-        let output = program.connect::<T, (T, U)>(left);
-        let mut latest = Latest::new(emit_on);
+        let output = program.connect::<T, V>(left);
         program.nodes.push(Box::new(move |slots| {
-            let pair = latest.update(slots.take::<T>(left), slots.take::<U>(right));
-            slots.put(output, pair);
+            let value = f(slots.take::<T>(left), slots.take::<U>(right));
+            slots.put(output, value);
             Ok(())
         }));
         self.at(output, self.items_of)
@@ -254,7 +288,7 @@ struct Slots {
     values: Vec<Box<dyn Any + Send>>,
     /// The `flatten` whose next item goes through the graph now.
     resume: Option<usize>,
-    /// The `flatten` steps that still have items, the innermost last.
+    /// The `flatten` steps that may still have items, the innermost last.
     unfinished: Vec<usize>,
 }
 
@@ -309,6 +343,7 @@ pub(crate) struct Graph<S, K, T, U> {
     output: usize,
     /// The key of the record that is going through the graph.
     key: Option<K>,
+    turn: Turn,
     _marker: PhantomData<fn(T) -> U>,
 }
 
@@ -342,6 +377,7 @@ where
             program,
             output,
             key: None,
+            turn: Turn::default(),
             _marker: PhantomData,
         }
     }
@@ -382,8 +418,8 @@ where
                 Ok(Some(value)) => {
                     return Poll::Ready(Some(Ok(Event::Record(key.clone(), value))));
                 }
-                Ok(None) => {}
-                Err(error) => return Poll::Ready(Some(Err(error.at_key(key.describe())))),
+                Ok(None) => ready!(this.turn.poll_go_on(cx)),
+                Err(error) => return Poll::Ready(Some(Err(error.at_key(key)))),
             }
         }
     }

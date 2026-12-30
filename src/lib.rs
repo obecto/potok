@@ -38,15 +38,14 @@ mod combine;
 mod error;
 mod event;
 mod graph;
-mod latest;
 mod merge;
 mod pipeline;
 mod runtime;
+mod turn;
 
 pub use error::{BoxError, Error, ErrorKind, Step};
 pub use event::{Event, EventResult, Key, Unkeyed};
 pub use graph::Handle;
-pub use latest::EmitOn;
 pub use pipeline::{Input, IntoPipeline, Pipeline, from_events, try_from_events};
 pub use runtime::Runtime;
 #[cfg(feature = "tokio")]
@@ -54,5 +53,5 @@ pub use runtime::TokioRuntime;
 
 /// The names that most programs need.
 pub mod prelude {
-    pub use crate::{EmitOn, Event, Handle, IntoPipeline, Pipeline, Runtime};
+    pub use crate::{Event, Handle, IntoPipeline, Pipeline, Runtime};
 }

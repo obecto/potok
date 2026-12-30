@@ -1,9 +1,10 @@
 //! A bounded queue between two tasks.
 //!
-//! Whoever wakes the other side gives way to the runtime once. Without this, the two sides can end
-//! up taking turns instead of running in parallel: Tokio, for one, keeps a woken task on the thread
-//! that woke it until the task that runs there gives way. A step that computes without waiting
-//! would then hold back the other side until the buffer is full or empty.
+//! Whoever wakes the other side gives way to the runtime once. The result does not depend on it. It
+//! only helps the two sides to run in parallel on the multi-threaded runtime of Tokio, which
+//! usually keeps a woken task on the thread that woke it until the task that runs there gives way.
+//! A step that computes without waiting would then hold back the other side. Other runtimes may
+//! continue either side first.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -17,6 +18,7 @@ use futures_util::future::{AbortHandle, abortable, poll_fn};
 use crate::error::{Error, Step};
 use crate::pipeline::Fused;
 use crate::runtime::Runtime;
+use crate::turn::Turn;
 
 /// An item of the source. `None` is its end.
 type Message<E> = Option<Result<E, Error>>;
@@ -114,7 +116,9 @@ async fn fill<S, E>(mut source: Fused<S>, writer: Writer<E>)
 where
     S: Stream<Item = Result<E, Error>> + Unpin,
 {
+    let mut turn = Turn::default();
     loop {
+        turn.go_on().await;
         // Room comes first: a record that is read earlier would wait outside the buffer.
         poll_fn(|cx| writer.poll_room(cx)).await;
         let message = source.next().await;
@@ -124,25 +128,9 @@ where
             return;
         }
         if reader_was_waiting {
-            give_way().await;
+            turn.end();
         }
     }
-}
-
-/// Returns to the runtime once and asks to be continued right away.
-///
-/// The task goes to the end of the line, where another thread can pick it up.
-async fn give_way() {
-    let mut done = false;
-    poll_fn(|cx| {
-        if done {
-            return Poll::Ready(());
-        }
-        done = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
 }
 
 struct Writer<E>(Shared<E>);
@@ -181,7 +169,8 @@ impl<E> Drop for Writer<E> {
 
 struct Reader<E> {
     queue: Shared<E>,
-    /// A message that was taken out just before giving way.
+    /// A message that was taken out just before giving way. If the read is cancelled at that point,
+    /// the message waits here for the next one, in addition to those in the queue.
     next: Option<Message<E>>,
     task: AbortHandle,
 }

@@ -5,52 +5,10 @@ mod support;
 use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
-use potok::{Error, ErrorKind, EventResult};
+use potok::{Error, ErrorKind};
 use proptest::prelude::*;
+use support::items::{self, Item, Record, delays, input, start, start_with};
 use support::{TestRuntime, delayed, within_limit};
-
-type Record = (u8, char, usize);
-
-/// What an input sends, and also what a merge should give.
-#[derive(Clone, Debug, PartialEq)]
-enum Item {
-    Record(Record),
-    Complete(u8),
-    /// The input that failed, and the time of the record if the step that failed knew it.
-    Failed(char, Option<u8>),
-}
-
-/// An ordered input. Its signals can be later than the last record, equal, older or repeated. It
-/// ends, fails at a record, which can also be a late one, or fails without a record.
-fn input(name: char) -> impl Strategy<Value = Vec<Item>> {
-    let signal = prop::option::weighted(0.4, -2_i16..4);
-    let steps = prop::collection::vec((0_u8..3, prop::bool::weighted(0.8), signal), 0..12);
-    (steps, 0..5).prop_map(move |(steps, end)| {
-        // The earliest time that a record can still have.
-        // It starts at 3, so that every failure has a time after 0, where the model starts.
-        let mut time = 3;
-        let mut items = Vec::new();
-        for (position, (step, record, signal)) in steps.into_iter().enumerate() {
-            time += step;
-            if record {
-                items.push(Item::Record((time, name, position)));
-            }
-            if let Some(distance) = signal {
-                let complete = time.saturating_add_signed(distance as i8);
-                items.push(Item::Complete(complete));
-                time = time.max(complete + 1);
-            }
-        }
-        match end {
-            0 => items.push(Item::Failed(name, Some(time))),
-            // This one can be out of order, which is an error of its own.
-            1 => items.push(Item::Failed(name, Some(time - 2))),
-            2 => items.push(Item::Failed(name, None)),
-            _ => {}
-        }
-        items
-    })
-}
 
 /// The complete result, computed without any waiting: every item gets its place, the items of both
 /// inputs are sorted by it, and everything after the first error is cut off.
@@ -92,67 +50,11 @@ fn expected(left: &[Item], right: &[Item]) -> Vec<Item> {
     result
 }
 
-/// The input as a pipeline. An item goes in when its delay has passed.
-fn start(
-    runtime: &TestRuntime,
-    items: &[Item],
-    delays: &[u64],
-) -> Pipeline<impl potok::Source<Key = u8, Record = Record> + Send> {
-    start_with(runtime, items, delays, stream::empty())
-}
-
-/// The same with `rest` after the last item.
-fn start_with<'r, R>(
-    runtime: &'r TestRuntime,
-    items: &[Item],
-    delays: &[u64],
-    rest: R,
-) -> Pipeline<impl potok::Source<Key = u8, Record = Record> + Send + use<'r, R>>
-where
-    R: futures::Stream<Item = Event<u8, Record>> + Unpin + Send,
-{
-    const FAILS: usize = usize::MAX;
-    let name = items.iter().find_map(|item| match item {
-        Item::Record((_, name, _)) | Item::Failed(name, _) => Some(*name),
-        Item::Complete(_) => None,
-    });
-    let name = name.unwrap_or('?');
-    let events = items.iter().map(move |item| match item {
-        Item::Record(record) => Ok(Event::Record(record.0, *record)),
-        Item::Complete(time) => Ok(Event::CompleteTo(*time)),
-        Item::Failed(_, Some(time)) => Ok(Event::Record(*time, (*time, name, FAILS))),
-        Item::Failed(_, None) => Err("connection lost"),
-    });
-    let events: Vec<_> = delays.iter().copied().cycle().zip(events).collect();
-    let events = delayed(runtime, events).chain(rest.map(Ok));
-    potok::try_from_events(events)
-        .try_map(|record| match record.2 {
-            FAILS => Err("broken record"),
-            _ => Ok(record),
-        })
-        .named(name)
-}
-
 fn read(
     runtime: &TestRuntime,
     pipeline: Pipeline<impl potok::Source<Key = u8, Record = Record>>,
 ) -> Vec<Item> {
-    let item = |event: EventResult<u8, Record>| match event {
-        Ok(Event::Record(time, record)) => {
-            assert_eq!(time, record.0, "a record keeps its key");
-            Item::Record(record)
-        }
-        Ok(Event::CompleteTo(time)) => Item::Complete(time),
-        Err(error) => {
-            let name = error.input().unwrap().chars().next().unwrap();
-            Item::Failed(name, error.key().map(|key| key.parse().unwrap()))
-        }
-    };
-    runtime.run(pipeline.into_events().map(item).collect())
-}
-
-fn delays() -> impl Strategy<Value = Vec<u64>> {
-    prop::collection::vec(prop_oneof![Just(0), 0_u64..50], 13)
+    items::read(runtime, pipeline, |record| record.0)
 }
 
 /// Neither input has a time before it fails, so the first error that arrives is the one.

@@ -2,6 +2,8 @@
 //! the tasks that depends only on the seed.
 #![allow(dead_code)] // Every test file uses a part of it.
 
+pub mod items;
+
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};

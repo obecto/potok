@@ -118,7 +118,7 @@ where
 {
     let mut turn = Turn::default();
     loop {
-        turn.go_on().await;
+        poll_fn(|cx| turn.poll_go_on(cx)).await;
         // Room comes first: a record that is read earlier would wait outside the buffer.
         poll_fn(|cx| writer.poll_room(cx)).await;
         let message = source.next().await;

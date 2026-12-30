@@ -1,3 +1,4 @@
+use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -11,7 +12,7 @@ use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::graph::{Graph, Handle};
 use crate::merge::Merge;
 use crate::runtime::Runtime;
-use crate::turn::Turn;
+use crate::turn::{LIMIT, Turn, give_way};
 
 /// A stream with the operators of potok.
 ///
@@ -484,12 +485,18 @@ where
     /// # }).unwrap();
     /// ```
     pub async fn sink(mut self, mut f: impl FnMut(T)) -> Result<(), Error> {
-        let mut turn = Turn::default();
-        while let Some(value) = self.try_next().await? {
-            f(value);
-            turn.go_on().await;
-        }
-        Ok(())
+        poll_fn(|cx| {
+            // A `Turn` would do the same, but this loop is measurably faster.
+            for _ in 0..LIMIT {
+                match ready!(self.poll_next_unpin(cx)) {
+                    Some(Ok(value)) => f(value),
+                    Some(Err(error)) => return Poll::Ready(Err(error)),
+                    None => return Poll::Ready(Ok(())),
+                }
+            }
+            give_way(cx)
+        })
+        .await
     }
 
     /// Reads the records together with their keys and the `CompleteTo` signals between them.

@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 15 · 30 December 2026**
+**Draft 16 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -179,21 +179,26 @@ let totals = payments
 
 - **`records(capacity)` keeps the records**, up to the capacity in each period. One more is an error, because
   waiting would never free any room. **`accumulate` keeps only a running value** and needs no capacity.
-- **The result is a `Window`** with its `start`, its `end`, the `value` and `is_complete`. Only a last window that
-  the end of the input cut short is not complete. potok cannot know whether something came before the first
-  record.
+- **The result is a `Window`** with its `start`, its `end`, the `value` and `is_complete`. Only windows that the
+  end of the input cut short are not complete. With `every` there can be several, and they come out in the order
+  of their ends. potok cannot know whether something came before the first record.
 - **A window includes its start but not its end.** A record exactly on the border belongs to the later one.
   Windows start at multiples of the length, or of the step with `every`, counted from the zero of the time
   type. For `SystemTime` that is the Unix epoch. The step cannot be longer than the length, because records
   between two windows would then disappear. Building such a pipeline panics.
+- **Windows that would start before the smallest time of the type do not exist.** With unsigned times, the first
+  one of `window(60).every(10)` is therefore from 0 to 60. A record that would then be in no window at all is an
+  error, and so is a record in a window whose end does not fit in the type.
+- **With `every`, a record can be in several windows**, so records must be `Clone`.
 - **A window comes out with the first record at or after its end**, or with a `CompleteTo` for its end or later. A
   signal for an earlier time is not enough, because potok does not know whether another time lies between.
   A session comes out in the same way.
 - **A period without records gives no window**, unless the program asks for it with `with_empty()`. Its value is
-  then an empty list, or the start value of `accumulate`. These windows begin after the first record and come
-  one by one, each when its time is complete. A gap of any length therefore takes no memory, but a wrong time
-  far ahead gives a window for every period up to it. With `group_by`, each group gets its own, until it ends.
-  To repeat the last known value instead, keep it in an `accumulate` after the window.
+  then an empty list, or the start value of `accumulate`. These windows begin after the first record and come one
+  by one, each when its time is complete. A period that is not over when the input ends gives no empty window. A
+  gap of any length therefore takes no memory, but a wrong time far ahead gives a window for every period up to
+  it. With `group_by`, each group gets its own, until it ends. To repeat the last known value instead, keep it in
+  an `accumulate` after the window.
 - **A session ends `gap` after its last record.** A record that comes exactly then starts a new one.
 - **A chunk has the key of its last record.** A `CompleteTo` that comes while a chunk is filling waits for it,
   because the chunk may not come after its time was declared complete.
@@ -339,10 +344,10 @@ let readings = sensor.keyed(|r| r.time);
 The key stays with the record through the following steps, so `map` changes only the value. A window has
 the time of its end as its key. Operators that need time accept only keyed streams.
 
-Operators that calculate with time, such as `window` and `delay`, also need a key that implements `Time`: it
-can be moved by a distance and knows where a period starts. potok implements it for integers, with integer
-distances, and for `SystemTime`, with `Duration`. A program can implement it for its own types. A time that
-does not fit in the type is an error and never wraps around. If potok only needs it for a comparison, it is
+Operators that calculate with time, such as `window` and `delay`, also need a key that implements `Time`: it can
+be moved by a distance in both directions and knows where a period starts. potok implements it for integers, with
+integer distances, and for `SystemTime`, with `Duration`. A program can implement it for its own types. A time
+that does not fit in the type is an error and never wraps around. If potok only needs it for a comparison, it is
 later than every other time instead. `sort_by_time` then holds the record until the end.
 
 Any type can be a key if it can be ordered, cloned and printed, and is `Send`, `Sync` and `'static`. An error
@@ -393,9 +398,9 @@ keys stay in the order in which they came. A record that is late by exactly the 
 
 An input that is out of order but knows when a time is complete gives `Event`s as its records and uses
 `sort_events(distance, capacity)`. Their keys may be out of order. A `CompleteTo(t)` among them sends on
-everything held up to `t` and then goes on itself, so a quiet input does not hold anything back. A record at or
-below an earlier `CompleteTo` is late too, even if it is within the distance. `on_late` receives it like any other
-late record. Without `on_late` it is an error that names the record and the signal.
+everything held up to `t` and then goes on itself, so a quiet input does not hold back anything up to `t`. A
+record at or below an earlier `CompleteTo` is late too, even if it is within the distance. `on_late` receives it
+like any other late record. Without `on_late` it is an error that names the record and the signal.
 
 ## 6. State
 
@@ -492,8 +497,8 @@ the pauses of `retry`. It never decides which records come out or what they cont
 - **An error that ended an input is final.** An input that can go on after a failure gives `Result`s as its records.
   `try_map(|r| r).on_error(g)` then handles them.
 - **`retry` repeats an async call** with a limit and a pause that the program chooses.
-- **When an input ends**, operators send what they still hold, such as the last window, and then end too.
-  The last window is marked if it is not complete.
+- **When an input ends**, operators send what they still hold, such as the last window, and then end too. Windows
+  that the end of the input cut short are marked as not complete.
 - **When an error ends the stream**, unfinished windows, sessions and chunks are not sent, because they would look
   like results. `sort_by_time` still sends the records it holds, because each of them is whole.
 - **When a stream is dropped**, the tasks that potok started for it stop.

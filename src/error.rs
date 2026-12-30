@@ -41,6 +41,9 @@ pub enum ErrorKind {
     TooLate,
     /// A step has to hold more records than its capacity. Waiting would never free any room.
     CapacityReached,
+    /// The type of the key has no room for the [`window`](crate::Pipeline::window) or
+    /// [`session`](crate::Pipeline::session) of a record.
+    TimeOutOfRange,
     /// A task that potok started stopped before its input ended: a function in it panicked, or
     /// the runtime was shut down.
     TaskStopped,
@@ -237,6 +240,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "{step}: the capacity is reached and there is no room for the record with key {key}"
+                )
+            }
+            ErrorKind::TimeOutOfRange => {
+                write!(
+                    f,
+                    "{step}: the period of the record with key {key} does not fit in the type of the key"
                 )
             }
             ErrorKind::TaskStopped => {

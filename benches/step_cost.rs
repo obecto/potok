@@ -296,6 +296,18 @@ fn functions_and_lists() -> Vec<Variant> {
             let records = (0..count).map(|x| black_box(x ^ 7));
             sum(stream::iter(records).pipeline().sort_by_time(|x| *x, 7, 16))
         }),
+        variant("`window` of 16 records, `accumulate`", |count| {
+            let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
+            sum(records
+                .window(16)
+                .accumulate(0, |sum, x| *sum ^= x)
+                .map(|w| w.value))
+        }),
+        variant("the same, `every` 4 records", |count| {
+            let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
+            let windows = records.window(16).every(4);
+            sum(windows.accumulate(0, |sum, x| *sum ^= x).map(|w| w.value))
+        }),
         // Half of the records come from each input, so there is one result for two records.
         variant("`a.join_as_of(b)`", |count| {
             let [b, a] = inputs(count);

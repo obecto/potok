@@ -278,6 +278,15 @@ fn a_record_after_its_signal_is_late() {
     }
 }
 
+#[test]
+fn an_older_signal_opens_no_time_again() {
+    use Event::{CompleteTo, Record};
+    let events = stream::iter([CompleteTo(10_u64), CompleteTo(1), Record(2, 2)]);
+    let (_, error) = until_error(events.pipeline().sort_events(100, 10));
+    assert_eq!(error.kind(), ErrorKind::AlreadyComplete);
+    assert_eq!((error.key(), error.previous_key()), (Some("2"), Some("10")));
+}
+
 /// A signal closes the times up to its own and no other. After it the distance counts as before.
 #[test]
 fn a_record_just_above_the_signal_is_accepted_within_the_distance() {
@@ -375,15 +384,15 @@ fn a_capacity_of_zero_is_refused() {
 
 #[test]
 fn a_time_that_does_not_fit_never_wraps_around() {
-    assert_eq!(250_u8.later(5), Some(255));
-    assert_eq!(250_u8.later(6), None);
-    assert_eq!((-100_i8).later(200), Some(100));
-    assert_eq!(i64::MIN.later(u64::MAX), Some(i64::MAX));
-    assert_eq!(1_i64.later(u64::MAX), None);
+    assert_eq!(250_u8.later(&5), Some(255));
+    assert_eq!(250_u8.later(&6), None);
+    assert_eq!((-100_i8).later(&200), Some(100));
+    assert_eq!(i64::MIN.later(&u64::MAX), Some(i64::MAX));
+    assert_eq!(1_i64.later(&u64::MAX), None);
     let start = SystemTime::UNIX_EPOCH;
     let second = Duration::from_secs(1);
-    assert_eq!(start.later(second), Some(start + second));
-    assert_eq!(start.later(Duration::MAX), None);
+    assert_eq!(start.later(&second), Some(start + second));
+    assert_eq!(start.later(&Duration::MAX), None);
 }
 
 #[test]

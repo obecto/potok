@@ -170,6 +170,19 @@ fn sorting_without_a_result() {
     });
 }
 
+#[test]
+fn a_window_that_does_not_end() {
+    within_limit(|| {
+        let (source, taken) = endless(|x| x);
+        let window = source.keyed(|x| *x).window(usize::MAX);
+        gives_way("window", window.accumulate((), |_, _| ()), &taken);
+
+        let (source, taken) = endless(|x| x);
+        let session = source.keyed(|x| *x).session(2);
+        gives_way("session", session.accumulate((), |_, _| ()), &taken);
+    });
+}
+
 /// With results as well, because the task that fills the quiet input may need the thread.
 #[test]
 fn a_busy_input_beside_a_quiet_one() {

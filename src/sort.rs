@@ -49,7 +49,7 @@ impl<K: Time, T> Held<K, T> {
             return Some((ErrorKind::AlreadyComplete, self.complete.as_ref()));
         }
         // A time that does not fit in the type is later than every key.
-        let limit = key.later(self.distance)?;
+        let limit = key.later(&self.distance)?;
         let latest = self.latest.as_ref();
         (Some(&limit) < latest).then_some((ErrorKind::TooLate, latest))
     }
@@ -57,7 +57,7 @@ impl<K: Time, T> Held<K, T> {
     /// Whether no earlier record can come any more: a signal says so, or a key later by the
     /// distance has arrived.
     fn is_due(&self, key: &K) -> bool {
-        let limit = || key.later(self.distance);
+        let limit = || key.later(&self.distance);
         self.is_complete(key) || limit().is_some_and(|limit| Some(&limit) <= self.latest.as_ref())
     }
 
@@ -118,7 +118,7 @@ where
     /// Its records are [`Event`]s, whose keys may be out of order. It does the same as
     /// [`sort_by_time`](Self::sort_by_time), which describes the rules and the errors. In addition, a
     /// `CompleteTo` among the events sends on all records that are held up to its time, and then
-    /// goes on itself. So an input that is quiet for a while holds nothing back if it sends one.
+    /// goes on itself. So an input that is quiet for a while holds back nothing up to that time.
     ///
     /// A record that comes after a `CompleteTo` for its time is late too, even if it is within the
     /// distance. Without [`on_late`](Self::on_late) it is an error of the kind

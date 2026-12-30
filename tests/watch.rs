@@ -113,6 +113,16 @@ fn every_operator_is_listed_after_its_inputs() {
         ["pipeline", "sort_events"]
     );
 
+    let source = || stream::iter([1_u32]).keyed(|x| *x);
+    assert_eq!(
+        operators(&source().window(5).every(1).with_empty().records(1)),
+        ["pipeline", "keyed", "window"]
+    );
+    assert_eq!(
+        operators(&source().session(5).records(1)),
+        ["pipeline", "keyed", "session"]
+    );
+
     let events = || stream::iter([Event::Record(1, 1)]);
     assert_eq!(operators(&potok::from_events(events())), ["from_events"]);
     let events = events().map(Ok::<_, potok::Error>);

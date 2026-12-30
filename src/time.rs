@@ -2,11 +2,15 @@ use std::time::{Duration, SystemTime};
 
 use crate::event::Key;
 
-/// A key that can be moved by a distance.
+/// A key that can be moved by a distance and knows where a period starts.
 ///
 /// Operators that calculate with time need it, such as
-/// [`sort_by_time`](crate::Pipeline::sort_by_time). It is implemented for the integers, whose
-/// distances are unsigned integers of the same size, and for [`SystemTime`] with [`Duration`].
+/// [`sort_by_time`](crate::Pipeline::sort_by_time) and [`window`](crate::Pipeline::window). It is
+/// implemented for the integers, whose distances are unsigned integers of the same size, and for
+/// [`SystemTime`] with [`Duration`].
+///
+/// In all three functions `None` means that the time does not fit in the type. They must not wrap
+/// around, and a later time must stay later when both are moved by the same distance.
 ///
 /// A program can implement it for its own types:
 ///
@@ -20,51 +24,105 @@ use crate::event::Key;
 /// impl Time for Frame {
 ///     type Distance = u32;
 ///
-///     fn later(&self, distance: u32) -> Option<Self> {
-///         self.0.checked_add(distance).map(Frame)
+///     fn later(&self, distance: &u32) -> Option<Self> {
+///         self.0.checked_add(*distance).map(Frame)
+///     }
+///
+///     fn earlier(&self, distance: &u32) -> Option<Self> {
+///         self.0.checked_sub(*distance).map(Frame)
+///     }
+///
+///     fn period_start(&self, step: &u32) -> Option<Self> {
+///         Some(Frame(self.0 - self.0 % step))
 ///     }
 /// }
 /// ```
 pub trait Time: Key + Ord {
-    /// How far two times are apart.
-    type Distance: Copy + Send + Sync + 'static;
+    /// How far two times are apart. Its `Default` is the distance of zero.
+    type Distance: Ord + Clone + Default + Send + 'static;
 
-    /// The time that is later by this distance, or `None` if it does not fit in the type. It must
-    /// not wrap around, and a later time must stay later when both are moved by the same distance.
-    fn later(&self, distance: Self::Distance) -> Option<Self>;
+    /// The time that is later by this distance.
+    fn later(&self, distance: &Self::Distance) -> Option<Self>;
+
+    /// The time that is earlier by this distance.
+    fn earlier(&self, distance: &Self::Distance) -> Option<Self>;
+
+    /// The last multiple of `step` that is not after this time, counted from the zero of the type.
+    ///
+    /// potok never calls it with a step of zero.
+    fn period_start(&self, step: &Self::Distance) -> Option<Self>;
 }
 
 impl Time for SystemTime {
     type Distance = Duration;
 
-    fn later(&self, distance: Duration) -> Option<Self> {
-        self.checked_add(distance)
+    fn later(&self, distance: &Duration) -> Option<Self> {
+        self.checked_add(*distance)
+    }
+
+    fn earlier(&self, distance: &Duration) -> Option<Self> {
+        self.checked_sub(*distance)
+    }
+
+    /// Counted from the Unix epoch.
+    fn period_start(&self, step: &Duration) -> Option<Self> {
+        match self.duration_since(Self::UNIX_EPOCH) {
+            Ok(after) => self.earlier(&rest(after, *step)),
+            Err(before) => match rest(before.duration(), *step) {
+                Duration::ZERO => Some(*self),
+                rest => self.earlier(&(*step - rest)),
+            },
+        }
     }
 }
 
+/// What is left of a duration after as many whole steps as fit.
+fn rest(duration: Duration, step: Duration) -> Duration {
+    const SECOND: u128 = 1_000_000_000;
+    let rest = duration.as_nanos() % step.as_nanos();
+    // It is not longer than the duration, so both parts fit.
+    Duration::new((rest / SECOND) as u64, (rest % SECOND) as u32)
+}
+
 macro_rules! integers {
-    ($($time:ty, $distance:ty, $add:ident;)*) => {$(
+    ($($time:ty, $distance:ty, $add:ident, $sub:ident, $rest:expr;)*) => {$(
         impl Time for $time {
             type Distance = $distance;
 
-            fn later(&self, distance: $distance) -> Option<Self> {
-                self.$add(distance)
+            fn later(&self, distance: &$distance) -> Option<Self> {
+                self.$add(*distance)
+            }
+
+            fn earlier(&self, distance: &$distance) -> Option<Self> {
+                self.$sub(*distance)
+            }
+
+            fn period_start(&self, step: &$distance) -> Option<Self> {
+                let rest: fn($time, $distance) -> $distance = $rest;
+                self.earlier(&rest(*self, *step))
             }
         }
     )*};
 }
 
-integers! {
-    u8, u8, checked_add;
-    u16, u16, checked_add;
-    u32, u32, checked_add;
-    u64, u64, checked_add;
-    u128, u128, checked_add;
-    usize, usize, checked_add;
-    i8, u8, checked_add_unsigned;
-    i16, u16, checked_add_unsigned;
-    i32, u32, checked_add_unsigned;
-    i64, u64, checked_add_unsigned;
-    i128, u128, checked_add_unsigned;
-    isize, usize, checked_add_unsigned;
+macro_rules! unsigned {
+    ($($time:ty)*) => {
+        integers! { $($time, $time, checked_add, checked_sub, |time, step| time % step;)* }
+    };
 }
+
+macro_rules! signed {
+    ($($time:ty, $distance:ty;)*) => {
+        integers! { $(
+            $time, $distance, checked_add_unsigned, checked_sub_unsigned, |time, step| {
+                match time.unsigned_abs() % step {
+                    rest if time < 0 && rest > 0 => step - rest,
+                    rest => rest,
+                }
+            };
+        )* }
+    };
+}
+
+unsigned! { u8 u16 u32 u64 u128 usize }
+signed! { i8, u8; i16, u16; i32, u32; i64, u64; i128, u128; isize, usize; }

@@ -48,6 +48,7 @@ mod sort;
 mod time;
 mod turn;
 mod watch;
+mod window;
 
 pub use error::{BoxError, Error, ErrorKind, Step};
 pub use event::{Event, EventResult, Key, Unkeyed};
@@ -61,6 +62,7 @@ pub use runtime::TokioRuntime;
 pub use sort::Sorted;
 pub use time::Time;
 pub use watch::{BufferState, Source, Watch, WatchedStep};
+pub use window::{Sessions, Window, Windows};
 
 /// The names that most programs need.
 pub mod prelude {

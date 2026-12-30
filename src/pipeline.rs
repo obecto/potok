@@ -3,7 +3,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::stream::{self, BoxStream};
+use futures_util::{StreamExt, TryStreamExt};
 
 use crate::buffer::Buffer;
 use crate::combine::{CombineLatest, WithLatestFrom};
@@ -119,6 +120,10 @@ impl<S> Pipeline<S> {
             events: Fused::new(source),
             turn: Turn::default(),
         }
+    }
+
+    pub(crate) fn into_fused(self) -> Fused<S> {
+        self.events
     }
 }
 
@@ -349,7 +354,7 @@ where
     /// The records of both streams in the order in which they arrive.
     ///
     /// The order can differ between runs, so the result has no keys. Use [`merge`](Self::merge)
-    /// for a result that can be repeated.
+    /// for a result that can be repeated, and [`union`](crate::union()) for a list of streams.
     pub fn union<R, K2>(
         self,
         other: Pipeline<R>,
@@ -407,6 +412,31 @@ where
     ) -> Pipeline<impl Stream<Item = EventResult<K, T>> + Unpin> {
         let name = name.into();
         Pipeline::new(self.events.map_err(move |error| error.name_input(&name)))
+    }
+
+    /// Gives pipelines that are built differently one common type, for a list or a field.
+    ///
+    /// Each record then costs an indirect call. The type can be written as
+    /// `Pipeline<BoxStream<'static, EventResult<K, T>>>`, with the `BoxStream` of
+    /// `futures::stream`.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let hall = futures::stream::iter([1, 4]).keyed(|time| *time).boxed();
+    /// let yard = futures::stream::iter(["2", "3"]);
+    /// let yard = yard.pipeline().try_map(str::parse).keyed(|time| *time).boxed();
+    /// assert_eq!(merge([hall, yard]).try_collect::<Vec<i32>>().await?, [1, 2, 3, 4]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn boxed<'a>(self) -> Pipeline<BoxStream<'a, EventResult<K, T>>>
+    where
+        S: Send + 'a,
+    {
+        Pipeline::new(Box::pin(self.events))
     }
 
     /// Makes room for `capacity` records between the steps before and after this point.
@@ -531,6 +561,8 @@ where
     /// error comes where that record would, after the earlier records of the other input. An error
     /// that belongs to no record, such as a lost connection, comes directly after the last item of
     /// its input.
+    ///
+    /// For a list of streams use [`merge`](crate::merge()).
     ///
     /// ```
     /// use futures::TryStreamExt;

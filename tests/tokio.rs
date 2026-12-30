@@ -26,6 +26,32 @@ async fn records_cross_threads_in_order() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_and_a_list_cross_threads() {
+    let numbers = |start: u64| {
+        stream(async move |out| {
+            for x in 0..5_000 {
+                out.send(3 * x + start).await;
+                if x % 1000 == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            Ok(())
+        })
+    };
+    let inputs = [0, 1, 2].map(|start| numbers(start).keyed(|x| *x).buffer(4));
+    let mut merged = merge(inputs);
+    let reader = tokio::spawn(async move {
+        let mut expected = 0;
+        while let Some(x) = merged.try_next().await? {
+            assert_eq!(x, expected);
+            expected += 1;
+        }
+        Ok::<_, potok::Error>(expected)
+    });
+    assert_eq!(reader.await.unwrap().unwrap(), 15_000);
+}
+
 /// Tokio does not run a woken task elsewhere while the one that woke it goes on. If the two sides
 /// of a buffer did not give way, they would take turns, one whole buffer at a time.
 #[tokio::test]

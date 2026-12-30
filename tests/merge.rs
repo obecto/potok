@@ -196,6 +196,37 @@ proptest! {
         prop_assert_eq!(read(&rt, merged), expected(&two, &c));
     }
 
+    /// The same for a list of any length, which also says which input failed.
+    #[test]
+    fn a_list_gives_the_same_as_one_merge_after_another(
+        inputs in (0_u8..6).prop_flat_map(|count| (0..count).map(|index| {
+            (input((b'a' + index) as char), delays())
+        }).collect::<Vec<_>>()),
+        seed: u64,
+    ) {
+        let fails_at_the_start = |items: &[Item]| matches!(items, [Item::Failed(_, None)]);
+        let early = inputs.iter().filter(|(items, _)| fails_at_the_start(items));
+        prop_assume!(early.count() < 2);
+        let rt = TestRuntime::new(seed);
+        let list = merge(inputs.iter().map(|(items, delays)| start(&rt, items, delays)));
+        let list = list.into_events().inspect_err(|error| {
+            let name = error.input().unwrap().as_bytes()[0];
+            assert_eq!(error.input_index(), Some(usize::from(name - b'a')));
+        });
+        let all = read(&rt, potok::try_from_events(list));
+        let mut items = inputs.iter().map(|(items, _)| items.clone());
+        let first = items.next().unwrap_or_default();
+        prop_assert_eq!(&all, &items.fold(first, |all, next| expected(&all, &next)));
+
+        // And the program that the documentation compares it with.
+        let rt = TestRuntime::new(seed);
+        let mut pipelines = inputs.iter().map(|(items, delays)| start(&rt, items, delays).boxed());
+        if let Some(first) = pipelines.next() {
+            let methods = pipelines.fold(first, |all, next| all.merge(next).boxed());
+            prop_assert_eq!(read(&rt, methods), all);
+        }
+    }
+
     /// An input that repeats old signals for ever says as little as one that is quiet.
     #[test]
     fn repeated_signals_hold_nothing_back((left, right) in (input('l'), input('r'))) {

@@ -236,6 +236,53 @@ fn small_steps<const W: usize>() -> Vec<Variant> {
     variants
 }
 
+/// An input whose keys are `start`, `start + distance` and so on.
+fn input(
+    count: u64,
+    start: u64,
+    distance: u64,
+) -> Pipeline<impl futures::Stream<Item = potok::EventResult<u64, u64>> + Unpin + Send> {
+    let records = (0..count / distance).map(move |x| black_box(x * distance + start));
+    stream::iter(records).keyed(|x| *x)
+}
+
+fn inputs<const N: usize>(
+    count: u64,
+) -> [Pipeline<impl futures::Stream<Item = potok::EventResult<u64, u64>> + Unpin + Send>; N] {
+    std::array::from_fn(|start| input(count, start as u64, N as u64))
+}
+
+/// The function against a source that is a stream already, and lists against methods.
+fn functions_and_lists() -> Vec<Variant> {
+    let source = |count| stream::iter((0..count).map(black_box)).pipeline();
+    vec![
+        variant("no function", move |count| sum(source(count))),
+        variant("`stream` that sends the same records", |count| {
+            sum(potok::stream(async move |out| {
+                for x in 0..count {
+                    out.send(black_box(x)).await;
+                }
+                Ok(())
+            }))
+        }),
+        variant("no function, `boxed`", move |count| {
+            sum(source(count).boxed())
+        }),
+        variant("`a.merge(b)`", |count| {
+            let [a, b] = inputs(count);
+            sum(a.merge(b))
+        }),
+        variant("`merge([a, b])`", |count| sum(merge(inputs::<2>(count)))),
+        variant("`merge` of 8", |count| sum(merge(inputs::<8>(count)))),
+        variant("`a.union(b)`", |count| {
+            let [a, b] = inputs(count);
+            sum(a.union(b))
+        }),
+        variant("`union([a, b])`", |count| sum(union(inputs::<2>(count)))),
+        variant("`union` of 8", |count| sum(union(inputs::<8>(count)))),
+    ]
+}
+
 /// Keeps the processor busy.
 fn work(mut x: u64, turns: u64) -> u64 {
     for _ in 0..turns {
@@ -278,19 +325,17 @@ fn two_steps(step: impl Fn(u64) -> u64 + Clone + Send + 'static) -> Vec<Variant>
     variants
 }
 
-async fn sum(
-    records: Pipeline<impl futures::Stream<Item = potok::EventResult<potok::Unkeyed, u64>> + Unpin>,
+async fn sum<K: potok::Key>(
+    records: Pipeline<impl futures::Stream<Item = potok::EventResult<K, u64>> + Unpin>,
 ) -> u64 {
     let mut sum = 0_u64;
     records.sink(|x| sum = sum.wrapping_add(x)).await.unwrap();
     sum
 }
 
-fn print_small_steps<const W: usize>(runtime: &Tokio) {
-    println!("\nRecords of {} bytes\n", W * 8);
+fn print_variants(runtime: &Tokio, variants: &[Variant]) {
     println!("| Variant | ns per record | Middle half of the rounds |\n|---|---:|---:|");
-    let variants = small_steps::<W>();
-    for (variant, cost) in variants.iter().zip(measure(runtime, &variants)) {
+    for (variant, cost) in variants.iter().zip(measure(runtime, variants)) {
         println!(
             "| {} | {:.1} | {:.1} to {:.1} |",
             variant.name, cost.median, cost.low, cost.high
@@ -340,7 +385,11 @@ fn main() {
 
     for (name, runtime) in [("two worker threads", &two), ("one thread", &one)] {
         println!("\n## Very small steps, {name}");
-        print_small_steps::<1>(runtime);
-        print_small_steps::<32>(runtime);
+        println!("\nRecords of 8 bytes\n");
+        print_variants(runtime, &small_steps::<1>());
+        println!("\nRecords of 256 bytes\n");
+        print_variants(runtime, &small_steps::<32>());
+        println!("\nFunctions and lists, records of 8 bytes\n");
+        print_variants(runtime, &functions_and_lists());
     }
 }

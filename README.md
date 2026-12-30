@@ -86,7 +86,7 @@ let range = readings.graph(|r| {
 result is a stream like any other:
 
 ```rust
-let alerts = stream(|out| async move {
+let alerts = stream(async move |out| {
     while let Some(reading) = readings.try_next().await? {
         let limit = limit_for(reading.room).await?;
         if reading.celsius > limit {

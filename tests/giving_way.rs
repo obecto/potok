@@ -221,6 +221,11 @@ fn an_input_with_a_record_ready_never_looks_empty() {
         check("keyed", || numbers().keyed(|x| *x));
         check("graph", || numbers().graph(|x| x.map(|x| x)));
         check("union", || numbers().union(none()));
+        check("a list for `union`", || union([numbers()]));
+        check("a list for `merge`", || {
+            let keyed = |start| numbers().keyed(move |x| x + start);
+            merge([keyed(0), keyed(5000)])
+        });
         check("with_latest_from", || {
             let one = stream::iter([0]).pipeline();
             numbers().with_latest_from(one).map(|(x, _)| x)

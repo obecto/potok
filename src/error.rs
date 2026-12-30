@@ -17,6 +17,7 @@ struct Inner {
     kind: ErrorKind,
     step: Step,
     input: Option<String>,
+    input_index: Option<usize>,
     key: Option<String>,
     /// The key of the record that failed, for `merge`. It can differ from the text above, which
     /// stays the same when the error goes through another pipeline.
@@ -69,6 +70,7 @@ impl Error {
             kind,
             step,
             input: None,
+            input_index: None,
             key: None,
             at: None,
             previous: None,
@@ -122,6 +124,13 @@ impl Error {
         self
     }
 
+    /// Sets the position in a list of inputs. A list further from the source takes the place of one
+    /// closer to it, because it is the one that the reader knows.
+    pub(crate) fn at_input(mut self, index: usize) -> Self {
+        self.0.input_index = Some(index);
+        self
+    }
+
     /// What went wrong.
     pub fn kind(&self) -> ErrorKind {
         self.0.kind
@@ -136,6 +145,27 @@ impl Error {
     /// one.
     pub fn input(&self) -> Option<&str> {
         self.0.input.as_deref()
+    }
+
+    /// The position of the input the error comes from, counted from 0, if the input was in a list
+    /// for [`merge`](crate::merge()) or [`union`](crate::union()).
+    ///
+    /// For a list in a list it is the position in the outer one. [`input`](Self::input) is the
+    /// name closest to the source, so together they show both ends of the way.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let rooms = [vec![1, 5], vec![2, 4, 3]];
+    /// let rooms = rooms.map(|times| futures::stream::iter(times).keyed(|time| *time));
+    /// let error = merge(rooms).try_collect::<Vec<_>>().await.unwrap_err();
+    /// assert_eq!(error.input_index(), Some(1));
+    /// # });
+    /// ```
+    pub fn input_index(&self) -> Option<usize> {
+        self.0.input_index
     }
 
     /// The key of the record that failed, in its `Debug` form.
@@ -155,12 +185,16 @@ impl fmt::Display for Error {
             kind,
             step,
             input,
+            input_index,
             key,
             previous,
             ..
         } = &*self.0;
-        if let Some(input) = input {
-            write!(f, "input {input:?}: ")?;
+        match (input_index, input) {
+            (Some(index), Some(input)) => write!(f, "input {index} ({input:?}): ")?,
+            (Some(index), None) => write!(f, "input {index}: ")?,
+            (None, Some(input)) => write!(f, "input {input:?}: ")?,
+            (None, None) => {}
         }
         let key = key.as_deref().unwrap_or("?");
         let previous = previous.as_deref().unwrap_or("?");
@@ -198,6 +232,7 @@ impl fmt::Debug for Error {
             kind,
             step,
             input,
+            input_index,
             key,
             at: _,
             previous,
@@ -207,6 +242,7 @@ impl fmt::Debug for Error {
             .field("kind", kind)
             .field("step", step)
             .field("input", input)
+            .field("input_index", input_index)
             .field("key", key)
             .field("previous", previous)
             .field("source", source)

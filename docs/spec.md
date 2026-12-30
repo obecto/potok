@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 11 · 30 December 2026**
+**Draft 12 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -375,15 +375,27 @@ let total = payments
   If it stops waiting for `save`, the pipeline goes on as before.
 - **Each input has a name and a position.** `position` says how to read it from a record, for example a number or
   an offset. The program opens the input right after the saved position, builds the pipeline again and calls
-  `restore` before the first read. The order check of `keyed` goes on from the last key as well.
+  `restore` before the first read.
+- **`position` belongs to the input**, so no step may come before it except the input's own `keyed`. The last key
+  is then saved with the position, and the order check goes on from there. A `keyed` further down is a step
+  with state like any other. So is `sort_by_time`, which holds records and therefore comes after `position`.
 - **Every step with state has a name and a version**, given by the author with `saved_as` right after the step.
   This includes steps that only hold records, such as `buffer` and `merge`. `save` fails if names are missing
   or repeated, and lists all of those steps. A restore with a missing step, an unknown step or another
   version is an error.
+- **A graph with a `flatten` needs a name too**, besides the one of the `flatten`: `graph(..).saved_as("items", 1)`.
+  The `flatten` saves the items that are left, and the graph saves the key of the record they came from.
 - **Changing the state is explicit.** The author can supply a function that converts an older version.
 - **Records that wait inside the pipeline are saved too**, for example in a buffer or a half-read `flatten`. For an
   open call of `map_async` its input is saved, and the call is made again after a restore. The service that is
   called must allow that.
+- **What is left of a `flatten` must have an end.** `saved_as` after it therefore accepts only iterators that know
+  how many items are left (`ExactSizeIterator`), such as those of a `Vec` or a `HashMap`. The compiler refuses
+  the others, for example `0..` or a filtered iterator. The items of a finite one can be collected first.
+- **An error that waits inside makes `save` fail** and name where the error comes from. The position of the input may
+  already be past the failed record, which would then be missing after a restore without anyone noticing.
+  The reader still gets the error in its place, and after that `save` fails as well. The state saved before
+  stays valid: a restore from it reads the record again.
 - **The program chooses the format and the place.** `save` gives one `State` value that implements `serde`, as an
   optional feature. It can be read back from any format that describes its own values, such as JSON or CBOR.
   The format must be able to hold the values: JSON has no `NaN`, for example. potok does not write files.
@@ -497,7 +509,7 @@ An operator is finished when it passes the checks that apply to it.
 | Example from the documentation | It compiles, runs and gives the result that is shown. |
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
-| Save and restore | The output matches a run without an interruption, wherever it is stopped. A step without a name makes `save` fail. |
+| Save and restore | The output matches a run without an interruption, wherever it is stopped. A step without a name, or an error that waits inside, makes `save` fail. |
 | State of another version | Restoring it fails, unless the author supplied a conversion. |
 | A record that goes back in time | The error names the input and both keys. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |

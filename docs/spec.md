@@ -155,7 +155,7 @@ Records of the same type from several streams become one stream. Every record co
 
 | Operator | Order of the output |
 |---|---|
-| `merge` | By the time of the records. For equal times, by the order in which the inputs are listed. |
+| `merge` ● | By the time of the records. For equal times, by the order in which the inputs are listed. |
 | `union` ● | By arrival. The order can differ between runs. |
 | `merge_by_priority` | Whatever is ready on the input with the higher priority goes first. |
 | `merge_in_turns` | One record from each input that has one ready. |

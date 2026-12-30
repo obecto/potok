@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 12 · 30 December 2026**
+**Draft 13 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -196,9 +196,17 @@ let totals = payments
 
 `group_by` works with `accumulate`, `changes`, `chunks`, `sliding`, `window` and `session`. The result is the
 group together with the value, and the grouping ends after that one step. More than `n` active groups are an
-error. With `idle(d)`, a group ends when it has had no record for `d` in the time of the data. It sends what
-it still holds, and starts anew if it comes back. When several groups have a result for the same time, they
-come out in the order in which the groups first appeared.
+error. With `idle(d)`, a group ends when it has had no record for `d` in the time of the data, and starts anew
+if it comes back. When several groups have a result for the same time, they come out in the order in which the
+groups first appeared.
+
+What a group still holds must not go back in time compared with the other groups:
+
+- **A chunk of a group that ends by `idle`** has the time of that end as its key, which is `d` after the last
+  record of the group.
+- **Chunks that are still filling when the input ends** have the key of the last record of all groups.
+- **A window or a session always comes at its own end.** A group that is idle ends after its last one. Without
+  `with_empty`, it does so even if the program sets no `idle`.
 
 ### Pace
 
@@ -296,6 +304,15 @@ Branches can meet if they went through the same `flatten` steps. Otherwise one h
 other has one, and nothing says which belong together. Building such a graph panics with an explanation
 that points to the place in the program.
 
+**A graph has only steps that do not use the key**, because all branches share the key of one record. So `window`,
+`session`, `sort_by_time`, `join_as_of`, `join_within` and the steps under [Pace](#pace) are not available there,
+and neither is `group_by` with `idle` or `chunks`. A window comes before the graph, and the branches work on the
+finished window. Windows of different lengths are made from a `share` and joined with `join_as_of`.
+
+`chunks` is available. When the input ends, the unfinished chunks of all branches go through the rest of the
+graph together. The results have the key of the last record that the graph received. A `CompleteTo` waits
+while any chunk in the graph is filling.
+
 ## 5. Time
 
 **potok never uses the computer's clock to decide a result.** The time comes from the records.
@@ -376,6 +393,11 @@ let total = payments
 - **Each input has a name and a position.** `position` says how to read it from a record, for example a number or
   an offset. The program opens the input right after the saved position, builds the pipeline again and calls
   `restore` before the first read.
+- **`state.position("payments")` tells where to open the input:** at the `Start`, `After` a position, or not at all
+  because it has `Ended`. A name that the state does not contain is an error.
+- **An input that has ended stays ended.** potok does not read it again after a restore, because the operators have
+  already sent what they held at its end. An input that will get more records later should therefore wait
+  instead of ending. An operator can read ahead, so the end may be seen before all records have come out.
 - **`position` belongs to the input**, so no step may come before it except the input's own `keyed`. The last key
   is then saved with the position, and the order check goes on from there. A `keyed` further down is a step
   with state like any other. So is `sort_by_time`, which holds records and therefore comes after `position`.
@@ -383,8 +405,9 @@ let total = payments
   This includes steps that only hold records, such as `buffer` and `merge`. `save` fails if names are missing
   or repeated, and lists all of those steps. A restore with a missing step, an unknown step or another
   version is an error.
-- **A graph with a `flatten` needs a name too**, besides the one of the `flatten`: `graph(..).saved_as("items", 1)`.
-  The `flatten` saves the items that are left, and the graph saves the key of the record they came from.
+- **A graph with a `flatten` or `chunks` needs a name too**, besides the names of those steps:
+  `graph(..).saved_as("items", 1)`. The steps save the items they hold, and the graph saves the key that belongs to
+  them.
 - **Changing the state is explicit.** The author can supply a function that converts an older version.
 - **Records that wait inside the pipeline are saved too**, for example in a buffer or a half-read `flatten`. For an
   open call of `map_async` its input is saved, and the call is made again after a restore. The service that is
@@ -398,7 +421,10 @@ let total = payments
   stays valid: a restore from it reads the record again.
 - **The program chooses the format and the place.** `save` gives one `State` value that implements `serde`, as an
   optional feature. It can be read back from any format that describes its own values, such as JSON or CBOR.
-  The format must be able to hold the values: JSON has no `NaN`, for example. potok does not write files.
+  potok does not write files.
+- **Every value comes back exactly as it was.** Some formats would change it without an error. JSON turns `NaN` and
+  `Some(None)` into `null`, and some readers change the last digit of a decimal number. `State` writes such
+  values in a form of its own that the format keeps.
 
 potok cannot see what a function keeps for itself. A closure given to `map` or a similar step should therefore
 keep nothing that affects the result. That is what `accumulate` is for.
@@ -509,7 +535,7 @@ An operator is finished when it passes the checks that apply to it.
 | Example from the documentation | It compiles, runs and gives the result that is shown. |
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
-| Save and restore | The output matches a run without an interruption, wherever it is stopped. A step without a name, or an error that waits inside, makes `save` fail. |
+| Save and restore | The output matches a run without an interruption, wherever it is stopped. A step without a name, or an error that waits inside, makes `save` fail. Every value is the same after JSON and CBOR, including `NaN`, `Some(None)` and the last digit of a number. |
 | State of another version | Restoring it fails, unless the author supplied a conversion. |
 | A record that goes back in time | The error names the input and both keys. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |

@@ -398,8 +398,8 @@ fn a_wait_does_not_begin_before_the_buffer_is_full() {
     assert_eq!(only_buffer(&watch).2, Some(1));
 }
 
-/// One wait can end and the next one begin while a watcher looks. No wait here is longer than two
-/// seconds, so nothing longer may be shown.
+/// One wait can end and the next one begin while a watcher looks. The new one has only just begun, so
+/// nothing of the old one may be shown.
 #[test]
 fn a_wait_is_never_shown_as_longer_than_it_was() {
     for the_clock_is_read_first in [false, true] {
@@ -426,9 +426,9 @@ fn a_wait_is_never_shown_as_longer_than_it_was() {
                 other.now()
             }
         });
-        let blocked = only_buffer(&watch).2;
-        assert!(blocked <= Some(2), "{blocked:?}");
-        assert_eq!(only_buffer(&watch).2, Some(0), "a new wait");
+        let blocked = || buffers(&watch)[0].blocked;
+        assert_eq!(blocked(), Some(Duration::ZERO), "a new wait");
+        assert_eq!(blocked(), Some(Duration::ZERO), "the clock stands still");
     }
 }
 

@@ -1,0 +1,41 @@
+[package]
+name = "potok"
+version = "0.1.0"
+edition = "2024"
+# The oldest compiler that knows edition 2024 and that current Tokio releases accept.
+rust-version = "1.85"
+description = "Composable reactive streams for async Rust"
+license = "MIT"
+repository = "https://github.com/todorkolev/potok"
+readme = "README.md"
+keywords = ["stream", "async", "reactive", "pipeline", "dataflow"]
+categories = ["asynchronous", "concurrency"]
+# Nothing goes to crates.io before the first release is agreed.
+publish = false
+
+[features]
+# The adapter for the Tokio runtime. The core does not need it.
+tokio = ["dep:tokio"]
+
+[dependencies]
+futures-core = "0.3.31"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+tokio = { version = "1.38", default-features = false, features = ["rt", "time"], optional = true }
+
+[dev-dependencies]
+futures = { version = "0.3.31", default-features = false, features = ["std", "executor"] }
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+tokio = { version = "1.38", default-features = false, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[[bench]]
+name = "step_cost"
+harness = false
+required-features = ["tokio"]
+
+[[test]]
+name = "tokio"
+required-features = ["tokio"]

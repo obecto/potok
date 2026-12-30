@@ -1,0 +1,107 @@
+//! The adapter for Tokio, on real threads.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures::stream::{self, StreamExt, TryStreamExt};
+use potok::prelude::*;
+use potok::{ErrorKind, TokioRuntime};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_cross_threads_in_order() {
+    for capacity in [1, 3, 64] {
+        let numbers = stream::iter(0..20_000_u64)
+            .pipeline()
+            .buffer(capacity)
+            .map(|x| x + 1);
+        let numbers = numbers.buffer(capacity);
+        let results: Vec<_> = numbers.try_collect().await.unwrap();
+        assert!(results.into_iter().eq(1..=20_000));
+    }
+}
+
+/// Tokio does not run a woken task elsewhere while the one that woke it goes on. If the two sides
+/// of a buffer did not give way, they would take turns, one whole buffer at a time.
+#[tokio::test]
+async fn the_side_that_wakes_the_other_gives_way() {
+    // Tokio polls the future of the test on another schedule than its tasks, so the reader is one.
+    let reader = async {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counter = taken.clone();
+        let source = stream::repeat_with(move || counter.fetch_add(1, Ordering::SeqCst));
+        let mut numbers = source.pipeline().buffer(100);
+
+        assert_eq!(numbers.try_next().await.unwrap(), Some(0));
+        let ahead = taken.load(Ordering::SeqCst);
+        assert!(
+            ahead <= 2,
+            "the first record waited until {ahead} were ready"
+        );
+
+        while taken.load(Ordering::SeqCst) < 101 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(numbers.try_next().await.unwrap(), Some(1));
+        assert_eq!(
+            taken.load(Ordering::SeqCst),
+            102,
+            "the free room was used before the next step"
+        );
+    };
+    tokio::spawn(reader).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pipeline_can_be_spawned() {
+    let numbers = stream::iter([1, 2, 3])
+        .keyed(|x| *x)
+        .graph(|n| n.combine_latest(n.map(|x| x * 2)))
+        .merge(stream::iter([(2, 0)]).keyed(|x| x.0))
+        .buffer(1);
+    let task = tokio::spawn(numbers.sink(drop));
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn dropping_stops_the_tasks() {
+    let alive = Arc::new(());
+    let guard = alive.clone();
+    let source = stream::iter([1]).chain(stream::pending()).map(move |x| {
+        let _ = &guard;
+        x
+    });
+    let mut numbers = source.pipeline().buffer(1);
+    assert_eq!(numbers.try_next().await.unwrap(), Some(1));
+    drop(numbers);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&alive) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the task and its source are dropped");
+}
+
+#[test]
+fn a_runtime_that_shuts_down_is_not_an_end() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut numbers = stream::iter([1])
+        .chain(stream::pending())
+        .pipeline()
+        .buffer(1);
+    assert_eq!(runtime.block_on(numbers.try_next()).unwrap(), Some(1));
+    drop(runtime);
+    let error = futures::executor::block_on(numbers.try_next()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TaskStopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sleep_uses_the_clock_of_tokio() {
+    let start = tokio::time::Instant::now();
+    TokioRuntime.sleep(Duration::from_secs(3)).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+}

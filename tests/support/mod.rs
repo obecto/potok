@@ -1,0 +1,201 @@
+//! A runtime for tests: one thread, a clock that moves only when nothing else can, and an order of
+//! the tasks that depends only on the seed.
+#![allow(dead_code)] // Every test file uses a part of it.
+
+use std::future::Future;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use futures::Stream;
+use futures::future::BoxFuture;
+use futures::task::{ArcWake, waker};
+use potok::Runtime;
+
+#[derive(Clone)]
+pub struct TestRuntime(Arc<Mutex<State>>);
+
+struct State {
+    now: Duration,
+    random: u64,
+    tasks: Vec<Task>,
+    sleepers: Vec<(Duration, Waker)>,
+}
+
+struct Task {
+    future: BoxFuture<'static, ()>,
+    woken: Arc<Woken>,
+}
+
+struct Woken(AtomicBool);
+
+impl Woken {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicBool::new(true)))
+    }
+}
+
+impl ArcWake for Woken {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl TestRuntime {
+    pub fn new(seed: u64) -> Self {
+        let state = State {
+            now: Duration::ZERO,
+            random: seed,
+            tasks: vec![],
+            sleepers: vec![],
+        };
+        Self(Arc::new(Mutex::new(state)))
+    }
+
+    pub fn now(&self) -> Duration {
+        self.0.lock().unwrap().now
+    }
+
+    /// Runs `main` and all tasks. Only woken tasks are polled, so a lost wake-up shows as a stall.
+    pub fn run<F: Future>(&self, main: F) -> F::Output {
+        self.try_run(main)
+            .expect("nothing is left that could wake the test up")
+    }
+
+    /// Like `run`, but returns `None` if nothing can continue any more.
+    pub fn try_run<F: Future>(&self, main: F) -> Option<F::Output> {
+        let mut main = pin!(main);
+        let woken = Woken::new();
+        loop {
+            // The position after all tasks stands for `main`.
+            let mut ready = self.woken_tasks();
+            if woken.0.load(Ordering::SeqCst) {
+                ready.push(usize::MAX);
+            }
+            match self.pick(&ready) {
+                Some(usize::MAX) => {
+                    woken.0.store(false, Ordering::SeqCst);
+                    let waker = waker(woken.clone());
+                    if let Poll::Ready(out) = main.as_mut().poll(&mut Context::from_waker(&waker)) {
+                        return Some(out);
+                    }
+                }
+                Some(index) => self.poll_task(index),
+                None if self.advance() => {}
+                None => return None,
+            }
+        }
+    }
+
+    /// Lets the tasks go on as far as they can without time passing. Returns how many are left.
+    pub fn settle(&self) -> usize {
+        while let Some(index) = self.pick(&self.woken_tasks()) {
+            self.poll_task(index);
+        }
+        self.0.lock().unwrap().tasks.len()
+    }
+
+    fn woken_tasks(&self) -> Vec<usize> {
+        let state = self.0.lock().unwrap();
+        let woken = |index: &usize| state.tasks[*index].woken.0.load(Ordering::SeqCst);
+        (0..state.tasks.len()).filter(woken).collect()
+    }
+
+    fn pick(&self, ready: &[usize]) -> Option<usize> {
+        let mut state = self.0.lock().unwrap();
+        // splitmix64
+        state.random = state.random.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = state.random;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        (!ready.is_empty()).then(|| ready[(x % ready.len() as u64) as usize])
+    }
+
+    fn poll_task(&self, index: usize) {
+        // The task is taken out, because it may start others while it runs.
+        let mut task = self.0.lock().unwrap().tasks.swap_remove(index);
+        task.woken.0.store(false, Ordering::SeqCst);
+        let waker = waker(task.woken.clone());
+        // Like a real runtime, this one survives a task that panics.
+        let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            task.future.as_mut().poll(&mut Context::from_waker(&waker))
+        }));
+        if let Ok(Poll::Pending) = poll {
+            self.0.lock().unwrap().tasks.push(task);
+        }
+    }
+
+    /// Moves the clock to the next sleeper. Returns whether there is one.
+    fn advance(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some(next) = state.sleepers.iter().map(|(until, _)| *until).min() else {
+            return false;
+        };
+        state.now = next;
+        let (due, later) = state
+            .sleepers
+            .drain(..)
+            .partition(|(until, _)| *until <= next);
+        state.sleepers = later;
+        drop(state);
+        let due: Vec<(Duration, Waker)> = due;
+        due.into_iter().for_each(|(_, waker)| waker.wake());
+        true
+    }
+}
+
+impl Runtime for TestRuntime {
+    fn spawn(&self, future: BoxFuture<'static, ()>) {
+        self.0.lock().unwrap().tasks.push(Task {
+            future,
+            woken: Woken::new(),
+        });
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        let until = self.now() + duration;
+        Box::pin(Sleep {
+            runtime: self.clone(),
+            until,
+        })
+    }
+}
+
+struct Sleep {
+    runtime: TestRuntime,
+    until: Duration,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.runtime.0.lock().unwrap();
+        if state.now >= self.until {
+            return Poll::Ready(());
+        }
+        state.sleepers.push((self.until, cx.waker().clone()));
+        Poll::Pending
+    }
+}
+
+/// Sends each item after its own delay in milliseconds.
+pub fn delayed<T: Send + 'static>(
+    runtime: &TestRuntime,
+    items: impl IntoIterator<Item = (u64, T), IntoIter: Send + 'static>,
+) -> impl Stream<Item = T> + Send + 'static {
+    let runtime = runtime.clone();
+    futures::stream::unfold(items.into_iter(), move |mut items| {
+        let runtime = runtime.clone();
+        async move {
+            let (delay, item) = items.next()?;
+            if delay > 0 {
+                runtime.sleep(Duration::from_millis(delay)).await;
+            }
+            Some((item, items))
+        }
+    })
+}

@@ -1,0 +1,58 @@
+//! Pipelines over asynchronous streams.
+//!
+//! Start with any [`futures::Stream`](futures_core::Stream), turn it into a [`Pipeline`] with
+//! [`IntoPipeline`], and add operators. The result is a stream again.
+//!
+//! ```
+//! use futures::TryStreamExt;
+//! use potok::prelude::*;
+//!
+//! #[derive(Clone)]
+//! struct Reading {
+//!     time: u64,
+//!     celsius: f64,
+//! }
+//!
+//! # futures::executor::block_on(async {
+//! let hall = vec![Reading { time: 1, celsius: 20.0 }, Reading { time: 4, celsius: 26.0 }];
+//! let yard = vec![Reading { time: 2, celsius: 28.0 }, Reading { time: 3, celsius: 27.0 }];
+//!
+//! let hall = futures::stream::iter(hall).keyed(|r| r.time).named("hall");
+//! let yard = futures::stream::iter(yard).keyed(|r| r.time).named("yard");
+//! let warm = hall.merge(yard).map(|r| r.celsius).filter(|c| *c > 25.0);
+//!
+//! assert_eq!(warm.try_collect::<Vec<_>>().await?, [28.0, 27.0, 26.0]);
+//! # Ok::<(), potok::Error>(())
+//! # }).unwrap();
+//! ```
+//!
+//! The library is being built. It has the core operators of its specification so far.
+//!
+//! # Features
+//!
+//! - `tokio`: an implementation of [`Runtime`] for Tokio, and `buffer`, which uses it. Without this
+//!   feature potok does not depend on any runtime.
+
+mod buffer;
+mod combine;
+mod error;
+mod event;
+mod graph;
+mod latest;
+mod merge;
+mod pipeline;
+mod runtime;
+
+pub use error::{BoxError, Error, ErrorKind, Step};
+pub use event::{Event, EventResult, Key, Unkeyed};
+pub use graph::Handle;
+pub use latest::EmitOn;
+pub use pipeline::{Input, IntoPipeline, Pipeline, from_events, try_from_events};
+pub use runtime::Runtime;
+#[cfg(feature = "tokio")]
+pub use runtime::TokioRuntime;
+
+/// The names that most programs need.
+pub mod prelude {
+    pub use crate::{EmitOn, Event, Handle, IntoPipeline, Pipeline, Runtime};
+}

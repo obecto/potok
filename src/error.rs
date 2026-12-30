@@ -1,0 +1,187 @@
+use std::error::Error as StdError;
+use std::fmt;
+use std::panic::Location;
+
+/// Any error that a step of a program can return.
+pub type BoxError = Box<dyn StdError + Send + Sync>;
+
+/// The error that ended a stream.
+///
+/// It says which step failed and, for a keyed stream, at which record.
+pub struct Error(Box<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    kind: ErrorKind,
+    step: Step,
+    input: Option<String>,
+    key: Option<String>,
+    previous: Option<String>,
+    source: Option<BoxError>,
+}
+
+/// What went wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The function of a step returned an error. It is the [`source`](StdError::source).
+    StepFailed,
+    /// A record has a key below the one before it.
+    BackInTime,
+    /// A record has a key that was already declared complete with `CompleteTo`.
+    AlreadyComplete,
+    /// A task that potok started stopped before its input ended: a function in it panicked, or
+    /// the runtime was shut down.
+    TaskStopped,
+}
+
+/// A step of a pipeline: the operator and the place in the program that added it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The name of the operator.
+    pub operator: &'static str,
+    /// Where the operator was called.
+    pub location: &'static Location<'static>,
+}
+
+impl Step {
+    #[track_caller]
+    pub(crate) fn here(operator: &'static str) -> Self {
+        let location = Location::caller();
+        Self { operator, location }
+    }
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`{}` at {}", self.operator, self.location)
+    }
+}
+
+impl Error {
+    fn new(kind: ErrorKind, step: Step) -> Self {
+        Self(Box::new(Inner {
+            kind,
+            step,
+            input: None,
+            key: None,
+            previous: None,
+            source: None,
+        }))
+    }
+
+    /// An error that already comes from potok stays as it is, so it still names the first step.
+    pub(crate) fn step_failed(step: Step, source: BoxError) -> Self {
+        match source.downcast::<Self>() {
+            Ok(error) => *error,
+            Err(source) => {
+                let mut error = Self::new(ErrorKind::StepFailed, step);
+                error.0.source = Some(source);
+                error
+            }
+        }
+    }
+
+    pub(crate) fn out_of_order(kind: ErrorKind, step: Step, previous: Option<String>) -> Self {
+        let mut error = Self::new(kind, step);
+        error.0.previous = previous;
+        error
+    }
+
+    pub(crate) fn task_stopped(step: Step) -> Self {
+        Self::new(ErrorKind::TaskStopped, step)
+    }
+
+    /// Sets the key unless the error already has one.
+    pub(crate) fn at_key(mut self, key: Option<String>) -> Self {
+        self.0.key = self.0.key.or(key);
+        self
+    }
+
+    /// Sets the name of the input unless one closer to the source is already there.
+    pub(crate) fn name_input(mut self, name: &str) -> Self {
+        self.0.input.get_or_insert_with(|| name.to_owned());
+        self
+    }
+
+    /// What went wrong.
+    pub fn kind(&self) -> ErrorKind {
+        self.0.kind
+    }
+
+    /// The step that failed.
+    pub fn step(&self) -> Step {
+        self.0.step
+    }
+
+    /// The name of the stream the error comes from, if [`named`](crate::Pipeline::named) gave it
+    /// one.
+    pub fn input(&self) -> Option<&str> {
+        self.0.input.as_deref()
+    }
+
+    /// The key of the record that failed, in its `Debug` form.
+    pub fn key(&self) -> Option<&str> {
+        self.0.key.as_deref()
+    }
+
+    /// For a record that came too late, the key it should not have been behind.
+    pub fn previous_key(&self) -> Option<&str> {
+        self.0.previous.as_deref()
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Inner {
+            kind,
+            step,
+            input,
+            key,
+            previous,
+            ..
+        } = &*self.0;
+        if let Some(input) = input {
+            write!(f, "input {input:?}: ")?;
+        }
+        let key = key.as_deref().unwrap_or("?");
+        let previous = previous.as_deref().unwrap_or("?");
+        match kind {
+            // The cause itself is the source of this error, so it is not repeated here.
+            ErrorKind::StepFailed => {
+                write!(f, "{step} failed")?;
+                if self.key().is_some() {
+                    write!(f, " for the record with key {key}")?;
+                }
+                Ok(())
+            }
+            ErrorKind::BackInTime => {
+                write!(
+                    f,
+                    "{step}: a record with key {key} came after one with key {previous}"
+                )
+            }
+            ErrorKind::AlreadyComplete => {
+                write!(
+                    f,
+                    "{step}: a record with key {key} came after CompleteTo({previous})"
+                )
+            }
+            ErrorKind::TaskStopped => {
+                write!(f, "{step}: its task stopped before the input ended")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0.source.as_deref().map(|e| e as _)
+    }
+}

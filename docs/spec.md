@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 3 · 30 December 2026**
+**Draft 4 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -39,10 +39,12 @@ connect to specific systems. The first version is for Rust only.
 
 ### Writing a pipeline
 
-Simple pipelines are written by chaining methods:
+Any `futures::Stream` becomes the input of a pipeline with `pipeline()`, or with `keyed` if its records
+have a time ([section 5](#5-time)). Simple pipelines are written by chaining methods:
 
 ```rust
 let warm = readings
+    .pipeline()
     .map(|r| r.celsius)
     .filter(|c| *c > 25.0);
 ```
@@ -58,25 +60,34 @@ let range = readings.graph(|r| {
 });
 ```
 
+In the other examples `readings` is already a pipeline. The records in a graph must be `Clone`. Only the
+second and later uses of a handle make a copy.
+
 A stream can also be written as an async function that reads any number of inputs. Inside, it can
 combine them, call other services or run a graph. This is the general form, and it is always available:
 
 ```rust
 let alerts = stream(|out| async move {
-    while let Some(reading) = readings.next().await {
-        let limit = limit_for(reading.room).await;
+    while let Some(reading) = readings.try_next().await? {
+        let limit = limit_for(reading.room).await?;
         if reading.celsius > limit {
             out.send(Alert::new(reading, limit)).await;
         }
     }
+    Ok(())
 });
 ```
+
+The function may use `?` on any error. An error ends the stream, as described in
+[section 8](#8-errors-and-endings).
 
 ### Running a pipeline
 
 - **Data drives the work.** A new record wakes the pipeline and moves forward through it. Nothing checks
   for updates on a timer.
 - **A pipeline starts when it is read** and stops when it is dropped.
+- **Reading gives `Result`s.** Each item is a record or the error that ended the stream, so an error
+  cannot be mistaken for a normal end. The usual loop is `while let Some(x) = stream.try_next().await?`.
 - **Neighboring synchronous steps run as one.** A record passes through all of them before the next one
   starts.
 - **Branches of a graph stay together.** When they meet again, the result never combines the new value of
@@ -89,6 +100,9 @@ must go on while the reader is busy, such as filling a buffer or running steps i
 separate tasks. potok starts them through a small `Runtime` trait with two abilities: start a task and
 sleep. An adapter for Tokio comes as an optional feature.
 
+An operator that starts tasks has two forms. The short one, such as `buffer(n)`, uses Tokio and comes with
+that feature. The one that ends in `_on`, such as `buffer_on(n, runtime)`, works with any runtime.
+
 ## 3. Operators
 
 Operators marked with ● form the core and come first.
@@ -98,6 +112,7 @@ Operators marked with ● form the core and come first.
 | Operator | What it does |
 |---|---|
 | `map` ● | Changes each record. |
+| `try_map` ● | The same, with a function that can fail. |
 | `filter` ● | Keeps the records that match. |
 | `filter_map` | Changes and filters in one step. |
 | `flatten` ● | Turns records that hold several items into separate records. |
@@ -170,8 +185,8 @@ Records from several streams become one result.
 | Operator | Result |
 |---|---|
 | `zip` | First with first, second with second. |
-| `combine_latest` ● | The latest value of every input, each time one of the chosen inputs (`emit_on`) has a new one. |
-| `with_latest_from` | Each record of the main input with the latest of the others. Main records that come before the others have a value are skipped. |
+| `combine_latest` ● | The latest value of every input, each time one of them has a new one. |
+| `with_latest_from` ● | Each record of the main input with the latest of the others. Main records that come before the others have a value are skipped. |
 | `zip_latest` | The same, but those early main records wait instead of being skipped. |
 | `join_as_of` | Each record with the latest one of the other input up to the same time. |
 | `join_within(d)` | The pairs whose times are at most `d` apart. |
@@ -180,6 +195,19 @@ Records from several streams become one result.
 `merge`, `join_as_of` and `join_within` work on the time of the records, so their result does not depend
 on which input is faster. The others respond to the order of arrival, except `zip` and `concat`, which
 depend only on the order inside each input.
+
+`combine_latest` and `with_latest_from` together cover every choice of inputs that lead to a result. For
+example, `a.combine_latest(b).with_latest_from(c)` gives a result for each new `a` or `b`, but not for `c`.
+
+### Inside a graph
+
+`combine_latest` and `with_latest_from` also bring the branches of a graph together. All branches handle a
+record before they meet. If a branch leaves the record out, for example with `filter`, its latest value is
+the one from an earlier record.
+
+Branches can meet if they went through the same `flatten` steps. Otherwise one has several records where the
+other has one, and nothing says which belong together. Building such a graph panics with an explanation
+that points to the place in the program.
 
 ## 5. Time
 
@@ -196,6 +224,14 @@ let readings = sensor.keyed(|r| r.time);
 The key stays with the record through the following steps, so `map` changes only the value. A window has
 the time of its end as its key. Operators that need time accept only keyed streams.
 
+When streams are combined, the result has a key only if its order is the order of time:
+
+- `merge` keeps the key of each record. `join_as_of` keeps the key of the main input, and a pair from
+  `join_within` has the later of its two times.
+- `with_latest_from` and `zip_latest` keep the key of the main input.
+- `union` and `combine_latest` follow the order of arrival, so their result has no key. `keyed` can name one
+  again if the records are in order.
+
 ### When a time is complete
 
 A window can close, and a merge can go on, only when no earlier record can come. Three things prove that:
@@ -204,6 +240,7 @@ A window can close, and a merge can go on, only when no earlier record can come.
   with key `t` may still follow.
 - **`CompleteTo(t)`.** A signal that no more records with a key up to and including `t` will come. It
   travels in the stream together with the records, so it cannot overtake them. Operators pass it on.
+  An input sends it through `from_events`, and `into_events` lets a program read it.
 - **The end of the input.**
 
 A quiet input holds back the operators that depend on it. An input that can be quiet for long should
@@ -255,9 +292,10 @@ blocked and the key of the last processed record. potok also names what the othe
 - **a slow step**: the one that reads from the last full buffer on the way to the output
 - **a slow reader**, if the output itself is full
 - **a quiet input** that a merge or a join needs
+- **a failed input** whose error waits for its place in a merge
 
-The program can ask for notices when a buffer reaches a chosen level, when it is full and when there is
-room again. They travel on a separate path and do not wait behind the data.
+The program can ask for notices when a buffer reaches a chosen level, when it is full, when there is room
+again and when an input fails. They travel on a separate path and do not wait behind the data.
 
 ### Live inputs
 
@@ -273,8 +311,11 @@ the gap is visible.
 ## 8. Errors and endings
 
 - **An error ends the stream by default.** The results before it are delivered first. The error names the
-  step and, for keyed streams, the record's key. `BackpressureError` is the exception: it is reported at
-  once.
+  step and, for keyed streams, the record's key. If the program gave the input a name with `named`, the
+  error has that too. `BackpressureError` is the exception: it is reported at once.
+- **In a `merge`, an error has its place in time.** The records of the other inputs that come before it are
+  delivered first, so the result can be repeated. If another input is quiet, this can take a while. A
+  program that watches the pipeline ([section 7](#watching-a-pipeline)) is told about the failure at once.
 - **Handling is explicit.** `on_error` lets the program replace the record, skip it or stop. `retry`
   repeats an async call with a limit and a pause that the program chooses.
 - **When an input ends**, operators send what they still hold, such as the last window, and then end too.
@@ -307,6 +348,8 @@ Every operator passes the checks that apply to it.
 |---|---|---|
 | Which stream interface? | `futures::Stream`. | It is what async Rust libraries already use. |
 | How are branches written? | Chaining for lines, `graph` for branches, `share` for independent readers. | One set of operators, and it is clear which parts run together. |
+| What does reading give? | `Result<T, Error>`. | A plain value would make an error look like the end of the stream. |
+| How is it chosen which inputs lead to a result? | With `combine_latest` and `with_latest_from`. There is no separate setting. | Two known operators cover every choice. |
 | Which async runtime? | None in the core. A small trait, with an adapter for Tokio. | potok fits into existing programs, and tests can control time. |
 | Which order does `merge` use? | The time of the records. `union` merges by arrival. | The result can be repeated. |
 | How does an input say that a time is complete? | With `CompleteTo(t)` inside the stream. | It keeps its place among the records. |

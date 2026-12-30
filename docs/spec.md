@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 7 · 30 December 2026**
+**Draft 8 · 30 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -68,7 +68,7 @@ A stream can also be written as an async function that reads any number of input
 combine them, call other services or run a graph. This is the general form, and it is always available:
 
 ```rust
-let alerts = stream(|out| async move {
+let alerts = stream(async move |out| {
     while let Some(reading) = readings.try_next().await? {
         let limit = limit_for(reading.room).await?;
         if reading.celsius > limit {
@@ -81,6 +81,14 @@ let alerts = stream(|out| async move {
 
 The function may use `?` on any error. An error ends the stream, as described in
 [section 8](#8-errors-and-endings).
+
+- **The function runs only while the stream is read.** `send` hands over one record and returns when the
+  reader has taken it and asks for the next one. At most one record waits. `buffer(n)` adds room.
+- **The stream ends when the function returns.** The function only borrows `out`, so it cannot keep it or
+  give it to a task that goes on after the end. The compiler refuses such a program. `send` therefore
+  has no error to report.
+- **A record that was handed over goes out**, even if the function stops waiting for `send`, for example
+  because it waits for several things and another one was ready first. The next `send` waits for room.
 
 ### Running a pipeline
 
@@ -183,6 +191,13 @@ Records of the same type from several streams become one stream. Every record co
 
 `merge` is the recommended default, because its result can be repeated.
 
+`merge` and `union` have two forms. The method joins two streams: `a.merge(b)`. The function takes a list of
+any length: `merge(inputs)`. It gives the same records in the same order as `a.merge(b).merge(c)`. An empty
+list gives a stream that ends at once, without an error.
+
+The streams in a list must have the same Rust type. `boxed()` gives differently built pipelines one common
+type, at the price of an indirect call for each record.
+
 ### Combine
 
 Records from several streams become one result.
@@ -211,8 +226,8 @@ that input would still have sent, including a signal or an error, is not read.
 `union`, `combine_latest` and `with_latest_from` take what is ready when they look. An input can have
 nothing ready although more is coming: its source may be slow, or a step before it may be giving way
 ([section 2](#running-a-pipeline)). The operator then goes on with the other input and the latest value it
-has. So the way stored data is read can change which values meet. If both inputs always have a record ready,
-one of them can also fall further behind with every such pause. Where values have to match in time, use
+has. So the way stored data is read can change which values meet, and one input may fall further and further
+behind the other. When a pause comes is not part of the contract. Where values have to match in time, use
 `join_as_of`.
 
 ### Inside a graph
@@ -270,7 +285,8 @@ therefore send `CompleteTo` now and then.
 
 A keyed input must be ordered. A record with a key below the previous one, or at or below the last
 `CompleteTo`, is an error that names the input and both keys. An input without a name (`named`) is shown by
-the place in the program where its key was set, and an input from a list also by its position there.
+the place in the program where its key was set, and an input from a list also by its position there
+([section 8](#8-errors-and-endings)).
 
 An input that is slightly out of order goes through `sort_by_time(distance, capacity)` first. It holds
 records until a key that is `distance` later has arrived, then sends them on in order. A record that is
@@ -334,6 +350,10 @@ the gap is visible.
 - **An error ends the stream by default.** The results before it are delivered first. The error names the
   step and, for keyed streams, the record's key. If the program gave the input a name with `named`, the
   error has that too. `BackpressureError` is the exception: it is reported at once.
+- **An error from a list of inputs has the position of its input**, counted from 0. This holds for every error
+  that comes through that input. If lists are nested, it is the position in the outermost one, because
+  that is the list the reader knows. The name from `named` is the one closest to the source. Together they
+  show both ends of the way.
 - **In a `merge`, an error has its place in time.** The records of the other inputs that come before it are
   delivered first, so the result can be repeated. If another input is quiet, this can take a while. A
   program that watches the pipeline ([section 7](#watching-a-pipeline)) is told about the failure at once.
@@ -383,6 +403,7 @@ Every operator passes the checks that apply to it.
 | Who stores state? | The program. potok checks names and versions. | Storage needs differ, and restoring the wrong state must not go unnoticed. |
 | What happens when a buffer is full? | The sender waits. | Memory stays bounded and data is kept. |
 
-These decisions have not been tested in code yet. The first implementation must confirm two of them in
-particular: that the `graph` closure is convenient to write with Rust's ownership rules, and that separate
-tasks do not cost too much for very small steps. If either fails, the decision is revised here first.
+The first implementation has confirmed two of these decisions. The `graph` closure is convenient to write: the
+handles can be copied, so branches need no clones or lifetimes. Steps without a buffer between them do
+not pay for a task. A small buffer costs a fraction of a microsecond per record, so it is for steps that
+do real work. How much work makes a buffer worth it has not been measured reliably yet.

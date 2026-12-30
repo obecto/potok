@@ -230,10 +230,9 @@ fn a_panic_reaches_the_reader() {
         out.send(1).await;
         panic!("broken sensor");
     });
-    let first = poll(&mut numbers);
+    assert!(matches!(poll(&mut numbers), Poll::Ready(Some(Ok(1)))));
     let panic = catch_unwind(AssertUnwindSafe(|| poll(&mut numbers).is_ready())).unwrap_err();
     assert_eq!(panic.downcast_ref(), Some(&"broken sensor"));
-    assert!(matches!(first, Poll::Ready(Some(Ok(1)))));
 }
 
 /// A function with a name, here for records that borrow.

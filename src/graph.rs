@@ -61,13 +61,9 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// use potok::prelude::*;
     ///
     /// # futures::executor::block_on(async {
-    /// let boxes = futures::stream::iter([(2, 3), (4, 5)]).pipeline();
-    /// let around = boxes.graph(|b| {
-    ///     let width = b.map(|(width, _)| width);
-    ///     let height = b.map(|(_, height)| height);
-    ///     width.combine_latest(height).map(|(width, height)| 2 * (width + height))
-    /// });
-    /// assert_eq!(around.try_collect::<Vec<_>>().await?, [10, 18]);
+    /// let celsius = futures::stream::iter([20, 25]).pipeline();
+    /// let fahrenheit = celsius.graph(|c| c.map(|c| c * 9 / 5 + 32));
+    /// assert_eq!(fahrenheit.try_collect::<Vec<_>>().await?, [68, 77]);
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```
@@ -216,13 +212,14 @@ impl<'g, T: Clone + Send + 'static> Handle<'g, T> {
     /// use potok::prelude::*;
     ///
     /// # futures::executor::block_on(async {
-    /// let levels = futures::stream::iter([1, 8, 3]).pipeline();
+    /// let levels = futures::stream::iter([1, 8, 3, 9]).pipeline();
     /// let with_last_high = levels.graph(|level| {
     ///     let high = level.filter(|level| *level > 5);
     ///     level.combine_latest(high)
     /// });
-    /// // There is no high level yet at the first record.
-    /// assert_eq!(with_last_high.try_collect::<Vec<_>>().await?, [(8, 8), (3, 8)]);
+    /// // There is no high level yet at the first record. The last one changes both branches, and there
+    /// // is no `(9, 8)` in between.
+    /// assert_eq!(with_last_high.try_collect::<Vec<_>>().await?, [(8, 8), (3, 8), (9, 9)]);
     /// # Ok::<(), potok::Error>(())
     /// # }).unwrap();
     /// ```

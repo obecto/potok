@@ -304,7 +304,7 @@ one, the time of the record. The results before it come out first.
 | **Order** | `sort_by_time`, `sort_events`, `on_late` |
 | **Run** | `sink`, `buffer`, `buffer_on`, `watch` |
 
-Each operator has a description and an example in its documentation. To read it, run
+The documentation describes them all, most with an example. To read it, run
 `cargo doc --open -p potok` in your program.
 
 ## Limitations

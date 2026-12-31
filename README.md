@@ -271,12 +271,12 @@ async fn main() -> Result<(), potok::Error> {
 **New data moves it.** A record that arrives wakes the pipeline up and goes forward through it. Nothing
 checks for updates on a timer.
 
-**It fits into async Rust.** Inputs and outputs are ordinary
-[`futures::Stream`](https://docs.rs/futures/latest/futures/stream/trait.Stream.html)s, so potok works with
+**It fits into async Rust.** Inputs and outputs are streams of the type
+[`futures::Stream`](https://docs.rs/futures/latest/futures/stream/trait.Stream.html), so potok works with
 the libraries you already use.
 
-**Time comes from the data.** Windows and joins use the time in the records, not the time of their arrival.
-That is why stored data gives the same result as live data.
+**Time comes from the data.** Windows, `merge` and `join_as_of` use the time in the records, not the time of
+their arrival. That is why they give the same result for stored data as for live data.
 
 **A slow step slows its source.** A full buffer makes the steps before it wait, so memory stays bounded and
 no record is dropped because of load. `watch` shows how full each buffer is while the pipeline runs.
@@ -294,13 +294,14 @@ one, the time of the record. The results before it come out first.
 
 ## What works today
 
-| | |
+| Task | Operators |
 | :--- | :--- |
+| **Start** | `pipeline`, `keyed`, `from_events`, `try_from_events`, `stream` |
 | **Change** | `map`, `try_map`, `map_async`, `try_map_async`, `flatten`, `accumulate`, `on_error` |
 | **Select** | `filter`, `filter_map`, `take`, `take_while`, `take_until`, `skip`, `skip_while`, `changes`, `unique` |
 | **Group** | `group_by`, `chunks`, `sliding`, `window`, `session` |
 | **Combine** | `merge`, `union`, `concat`, `join_as_of`, `combine_latest`, `with_latest_from`, `graph` |
-| **Order** | `keyed`, `sort_by_time`, `sort_events` |
+| **Order** | `sort_by_time`, `sort_events`, `on_late` |
 | **Run** | `sink`, `buffer`, `buffer_on`, `watch` |
 
 Each operator has a description and an example in its documentation. To read it, run
@@ -326,6 +327,7 @@ These are **not in the code yet**. There is no date for them.
 - Several independent readers of one stream: `share`
 - Joining records that are close in time: `join_within`
 - Fewer records when there are too many: `debounce`, `throttle` and `sample`
+- The other operators of the specification
 - Going from stored to live data with a ready operator, and time limits for live inputs
 - A first release on crates.io, with a guide
 

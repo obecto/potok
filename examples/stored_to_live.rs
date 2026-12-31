@@ -4,19 +4,18 @@
 //! cargo run --example stored_to_live --features tokio
 //! ```
 //!
-//! The sensor and its storage are made up. The sensor takes a reading every second. The program starts
-//! three seconds later, and needs two more to read the storage.
+//! The sensor and its storage are made up. The sensor takes ten readings in a second. The program
+//! starts after reading 3, and the sensor takes two more while the program reads the storage.
 
 use std::time::Duration;
 
 use futures::stream::{self, Stream, TryStreamExt};
 use potok::prelude::*;
 use potok::{BoxError, Source};
-use tokio::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Reading {
-    /// In seconds.
+    /// In tenths of a second.
     time: u64,
     celsius: f64,
     /// Only to show where it comes from. A real reading does not need it.
@@ -29,7 +28,7 @@ type Opened<S> = Result<(S, u64), BoxError>;
 /// Every reading once and in order: first the stored ones, then the live ones.
 ///
 /// `open_live` gives every reading after the time next to it. `read_storage` gives every reading up
-/// to and including the time next to it.
+/// to and including the time next to it, and none after that: a later one would come twice.
 async fn stored_to_live(
     open_live: impl Future<Output = Opened<impl Stream<Item = Reading> + Send + 'static>>,
     read_storage: impl Future<Output = Opened<impl Stream<Item = Reading>>>,
@@ -49,7 +48,7 @@ async fn stored_to_live(
     Ok(stored.concat(live.skip_while(move |r| r.time <= complete_to)))
 }
 
-const SECOND: Duration = Duration::from_secs(1);
+const STEP: Duration = Duration::from_millis(100);
 
 /// What the made-up sensor measures at this time.
 fn reading(time: u64, origin: &'static str) -> Reading {
@@ -61,42 +60,37 @@ fn reading(time: u64, origin: &'static str) -> Reading {
     }
 }
 
-/// The readings from now on, each at its own time.
-async fn open_live(start: Instant) -> Opened<impl Stream<Item = Reading> + Send + 'static> {
-    let live_from = start.elapsed().as_secs();
-    println!("The live input has every reading after second {live_from}.");
-    let next = move |time| async move {
-        tokio::time::sleep_until(start + SECOND * time as u32).await;
+/// The readings after time 3, one after each step.
+async fn open_live() -> Opened<impl Stream<Item = Reading> + Send + 'static> {
+    let live_from = 3;
+    println!("The live input has every reading after time {live_from}.");
+    let next = |time| async move {
+        tokio::time::sleep(STEP).await;
         Some((reading(time, "live"), time + 1))
     };
     Ok((stream::unfold(live_from + 1, next), live_from))
 }
 
-/// All readings so far. It takes two seconds to find them.
-async fn read_storage(start: Instant) -> Opened<impl Stream<Item = Reading>> {
-    tokio::time::sleep(2 * SECOND).await;
-    let complete_to = start.elapsed().as_secs();
-    println!("The storage has every reading up to second {complete_to}.");
+/// The readings up to time 5. It takes a little more than two steps to find them.
+async fn read_storage() -> Opened<impl Stream<Item = Reading>> {
+    tokio::time::sleep(STEP * 5 / 2).await;
+    let complete_to = 5;
+    println!("The storage has every reading up to time {complete_to}.");
     let readings = (0..=complete_to).map(|time| reading(time, "stored"));
     Ok((stream::iter(readings), complete_to))
 }
 
-// The clock is paused: when all tasks wait, it goes on to the next moment at once. So the program needs
-// no time and always prints the same. It works in the same way without `start_paused`.
-#[tokio::main(flavor = "current_thread", start_paused = true)]
+#[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    let start = Instant::now();
-    tokio::time::sleep(3 * SECOND).await;
-
-    let mut readings = stored_to_live(open_live(start), read_storage(start)).await?;
+    let mut readings = stored_to_live(open_live(), read_storage()).await?;
     for expected in 0..10 {
         let reading = readings.try_next().await?;
         let reading = reading.expect("the live input has no end");
         assert_eq!(reading.time, expected, "one is missing or came twice");
         let (celsius, origin) = (reading.celsius, reading.origin);
-        println!("second {expected}: {celsius:.1} °C, {origin}");
+        println!("time {expected}: {celsius:.1} °C, {origin}");
     }
-    println!("Every reading from second 0 to 9 came once.");
+    println!("Every reading from time 0 to 9 came once.");
     Ok(())
 }
 
@@ -124,10 +118,25 @@ mod tests {
         })
     }
 
-    /// Gives the readings with a pause of so many seconds before each.
+    /// Readings, and the times where the live input begins and the storage ends. Often these are times
+    /// of readings, so that some of them are at the place where the two meet.
+    fn inputs() -> impl Strategy<Value = (Vec<Reading>, u64, u64)> {
+        readings().prop_flat_map(|all| {
+            let mut times: Vec<_> = all.iter().map(|r| r.time).collect();
+            times.push(0);
+            let time = prop_oneof![0..40_u64, prop::sample::select(times)].boxed();
+            let both = prop_oneof![
+                (time.clone(), time.clone()),
+                time.prop_map(|time| (time, time)),
+            ];
+            (Just(all), both).prop_map(|(all, (from, to))| (all, from, to))
+        })
+    }
+
+    /// Gives the readings with a pause of so many steps before each.
     fn slowly(readings: Vec<Reading>, pause: u32) -> impl Stream<Item = Reading> + Send + 'static {
         stream::unfold(readings.into_iter(), move |mut left| async move {
-            tokio::time::sleep(SECOND * pause).await;
+            tokio::time::sleep(STEP * pause).await;
             Some((left.next()?, left))
         })
     }
@@ -138,10 +147,8 @@ mod tests {
         /// The live input may have only some of the readings at the time where it begins.
         #[test]
         fn every_reading_comes_once_or_the_program_says_that_some_are_missing(
-            all in readings(),
-            live_from in 0..40_u64,
+            (all, live_from, complete_to) in inputs(),
             seen_at_live_from in 0..4_usize,
-            complete_to in 0..40_u64,
             pauses in (0..3_u32, 0..3_u32, 0..30_u32),
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -159,7 +166,7 @@ mod tests {
             let result = runtime.block_on(async {
                 let open_live = async { Ok((live, live_from)) };
                 let read_storage = async {
-                    tokio::time::sleep(SECOND * pauses.2).await;
+                    tokio::time::sleep(STEP * pauses.2).await;
                     Ok((stored, complete_to))
                 };
                 let readings = stored_to_live(open_live, read_storage).await?;
@@ -172,6 +179,22 @@ mod tests {
                 prop_assert_eq!(result.unwrap(), all);
             }
         }
+    }
+
+    /// Three readings have the time where the parts meet, and the live input has only the last of them.
+    #[tokio::test]
+    async fn readings_at_the_meeting_point_come_once() {
+        let all = [(1, 1.0), (3, 2.0), (3, 3.0), (3, 4.0), (5, 5.0)];
+        let all = all.map(|(time, celsius)| Reading {
+            time,
+            celsius,
+            origin: "",
+        });
+        let live = stream::iter(all[3..].to_vec());
+        let stored = stream::iter(all[..4].to_vec());
+        let readings = stored_to_live(async { Ok((live, 3)) }, async { Ok((stored, 3)) });
+        let readings: Vec<_> = readings.await.unwrap().try_collect().await.unwrap();
+        assert_eq!(readings, all);
     }
 
     #[test]

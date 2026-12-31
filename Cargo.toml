@@ -31,6 +31,11 @@ tokio = { version = "1.38", default-features = false, features = ["macros", "rt-
 unsafe_code = "forbid"
 missing_docs = "warn"
 
+[[example]]
+name = "stored_to_live"
+required-features = ["tokio"]
+test = true
+
 [[bench]]
 name = "step_cost"
 harness = false

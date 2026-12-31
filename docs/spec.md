@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 27 · 31 December 2026**
+**Draft 28 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -327,6 +327,10 @@ Records of the same type from several streams become one stream. Every record co
 
 `merge` is the recommended default, because its result can be repeated.
 
+`concat` cannot know whether something is missing between its two inputs. The program has to make sure that the
+first one is complete up to where the second one begins. [Section 7](#from-stored-to-live-data) shows this for
+stored and live data.
+
 `merge` and `union` have two forms. The method joins two streams: `a.merge(b)`. The function takes a list of
 any length: `merge(inputs)`. An empty list gives a stream that ends at once, without an error.
 
@@ -606,6 +610,37 @@ at once, while the buffers are still full. The stream itself first gives the rec
 then the error. The program decides whether to finish them, do less work, reconnect or stop. If the other side
 closes the connection, the source reports an interruption, so the gap is visible.
 
+### From stored to live data
+
+A program often begins with stored records and goes on with live ones. It opens the live input first, so that
+nothing is lost while it reads the stored part:
+
+```rust
+// The live input has every record after `live_from`.
+let (live, live_from) = open_live().await?;
+let live = live.keyed(|r| r.time).live_buffer(10_000, Duration::from_secs(5));
+
+// The storage has every record up to and including `complete_to`.
+let (stored, complete_to) = storage.read().await?;
+if complete_to < live_from {
+    return Err("records are missing between the stored and the live part".into());
+}
+
+let stored = stored.keyed(|r| r.time);
+let all = stored.concat(live.skip_while(move |r| r.time <= complete_to));
+```
+
+Everything up to `complete_to` comes from the storage, and everything after it from the live input. Nothing is
+compared by content, so different records with the same time all stay.
+
+- **Both times are times of the records.** The program's own clock cannot replace them. If a live source gives its
+  records in order but does not say where it begins, the time of its first record can be `live_from`.
+- **A record must have the same time in both places.** Otherwise it can be missing or come twice.
+- **If the storage is behind**, the program can read it again a little later. The live input goes on collecting.
+- **The buffer has to hold what arrives while the stored part is read.** For a long history, the program first reads
+  the old part and opens the live input only for the rest.
+- **If the live source can begin at a given record**, none of this is needed: `stored.concat(live)` is enough.
+
 ### The clock
 
 The computer's clock measures waiting and nothing else: this limit, how long sending has been blocked, and
@@ -691,6 +726,7 @@ An operator is finished when it passes the checks that apply to it.
 | A live input over its limit | `watch()` shows the error while the buffers are still full. The stream gives the accepted records, then the error with the key of the record that found no room. |
 | A live input within its limit | A full buffer behind which nothing waits, or only the end or an error of the input, does not lead to `WaitedTooLong`, however long it takes. |
 | A live input that nobody reads yet | It collects from the moment it is built. If it is dropped before the first read, its task stops and the source is dropped. |
+| From stored to live data | If the stored part reaches the live one, every record comes out once and in order, also if several have the time where they meet. The program of section 7 ends with its error if it does not. |
 | Readers of one `share` that meet again | A pipeline that cannot continue ends with an error. One whose reader is only slow does not. |
 | Another runtime | The core builds without Tokio and passes the same checks with a test runtime. |
 

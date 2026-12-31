@@ -318,6 +318,9 @@ The documentation describes them all, most with an example. To read it, run
   a limit you choose.
 - A live source cannot wait. Give it a `live_buffer`: if a record waits too long for room there, the stream
   ends with an error instead of losing records unnoticed. Your program then decides how to go on.
+- No single operator goes from stored to live data. The
+  [specification](docs/spec.md#from-stored-to-live-data) shows how to do it, and
+  [this example](examples/stored_to_live.rs) is a complete program.
 - Inside a `graph` some operators are missing, such as `map_async`, `join_as_of` and sorting. Use them
   before or after it.
 
@@ -329,7 +332,6 @@ These are **not in the code yet**. There is no date for them.
 - Joining records that are close in time: `join_within`
 - Fewer records when there are too many: `debounce`, `throttle` and `sample`
 - The other operators of the specification
-- An example that goes from stored to live data
 - A first release on crates.io, with a guide
 
 Python bindings, and saving the state of a pipeline, may follow if there is a need for them.

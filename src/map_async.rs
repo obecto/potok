@@ -54,11 +54,15 @@ where
     /// `buffer` after this step keeps them going while the reader is busy.
     ///
     /// A call that is still running when the stream ends early or is dropped is dropped too. What it
-    /// has already done stays done, and the rest does not happen.
+    /// has already done stays done. Work that it has already handed to another task or service may
+    /// still finish.
     ///
     /// # Panics
     ///
     /// If `count` is 0.
+    ///
+    /// A panic in a call goes to the reader, or becomes an error if a `buffer` comes after this step.
+    /// Drop the stream after a panic: reading on can miss a record or wait forever.
     #[track_caller]
     pub fn map_async<U, C>(
         self,
@@ -103,6 +107,9 @@ where
     /// # Panics
     ///
     /// If `count` is 0.
+    ///
+    /// A panic in a call goes to the reader, or becomes an error if a `buffer` comes after this step.
+    /// Drop the stream after a panic: reading on can miss a record or wait forever.
     #[track_caller]
     pub fn try_map_async<U, E, F, C>(self, f: F, count: usize) -> Pipeline<TryMapAsync<S, K, F, C>>
     where

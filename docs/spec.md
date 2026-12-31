@@ -175,8 +175,9 @@ many signals between two records can also hold back new calls.
 
 A call that is still running when the stream ends early or is dropped is dropped too. This happens after an
 error, or when a later step such as `take` needs no more. What such a call has already done, for example a
-write to a database, stays done, and the rest does not happen. A call may also have finished for a record
-whose result never comes out.
+write to a database, stays done. potok does not run the call any further, but work that it has already handed
+to another task or service may still finish. A call may also have finished for a record whose result never
+comes out.
 
 ### Select
 

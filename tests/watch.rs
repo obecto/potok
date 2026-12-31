@@ -107,6 +107,27 @@ fn every_operator_is_listed_after_its_inputs() {
         operators(&filtered().union(one())),
         [&both[..], &["union"]].concat()
     );
+    let selected = one().filter_map(Some).skip(0).skip_while(|_| false);
+    let selected = selected.unique(1).take(9).take_while(|_| true);
+    assert_eq!(
+        operators(&selected.take_until(filtered())),
+        [
+            "pipeline",
+            "filter_map",
+            "skip",
+            "skip_while",
+            "unique",
+            "take",
+            "take_while",
+            "pipeline",
+            "filter",
+            "take_until"
+        ]
+    );
+    assert_eq!(
+        operators(&filtered().concat(one())),
+        ["pipeline", "filter", "pipeline", "concat"]
+    );
     assert_eq!(
         operators(&keyed().merge(keyed())),
         ["pipeline", "keyed", "pipeline", "keyed", "merge"]
@@ -169,7 +190,12 @@ fn the_steps_of_a_graph_are_listed() {
         let sum = list.accumulate(0, |sum, n| *sum += n);
         let pairs = list.filter(|_| true).combine_latest(sum);
         let pairs = pairs.with_latest_from(list);
-        pairs.chunks(2).sliding(2)
+        let lists = pairs.chunks(2).sliding(2);
+        lists
+            .filter_map(Some)
+            .skip(0)
+            .skip_while(|_| false)
+            .unique(1)
     });
     assert_eq!(
         operators(&numbers),
@@ -183,7 +209,11 @@ fn the_steps_of_a_graph_are_listed() {
             "combine_latest",
             "with_latest_from",
             "chunks",
-            "sliding"
+            "sliding",
+            "filter_map",
+            "skip",
+            "skip_while",
+            "unique"
         ]
     );
 }

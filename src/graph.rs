@@ -13,6 +13,7 @@ use crate::combine::Latest;
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
+use crate::select::{after, from_the_first_other, not_among_the_last};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
 
@@ -135,6 +136,81 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     #[track_caller]
     pub fn filter(self, mut f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, T> {
         self.step(Step::here("filter"), move |value| Ok(value.filter(&mut f)))
+    }
+
+    /// Changes each record, and leaves out those for which the function returns `None`.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let lines = futures::stream::iter(["19", "no signal", "26"]).pipeline();
+    /// let celsius = lines.graph(|line| line.filter_map(|line| line.parse::<i32>().ok()));
+    /// assert_eq!(celsius.try_collect::<Vec<_>>().await?, [19, 26]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn filter_map<U>(self, mut f: impl FnMut(T) -> Option<U> + Send + 'static) -> Handle<'g, U>
+    where
+        U: Send + 'static,
+    {
+        self.step(Step::here("filter_map"), move |value| {
+            Ok(value.and_then(&mut f))
+        })
+    }
+
+    /// Leaves out the first `count` records, like [`Pipeline::skip`](crate::Pipeline::skip).
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let levels = futures::stream::iter([3, 1, 5]).pipeline();
+    /// // The first records only warm up the running value.
+    /// let highest = levels.graph(|level| {
+    ///     level.accumulate(0, |highest, level| *highest = level.max(*highest)).skip(2)
+    /// });
+    /// assert_eq!(highest.try_collect::<Vec<_>>().await?, [5]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn skip(self, count: usize) -> Handle<'g, T> {
+        let mut keep = after(count);
+        self.step(
+            Step::here("skip"),
+            move |value| Ok(value.filter(|_| keep())),
+        )
+    }
+
+    /// Leaves out the records before the first one that does not match, like
+    /// [`Pipeline::skip_while`](crate::Pipeline::skip_while).
+    #[track_caller]
+    pub fn skip_while(self, f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, T> {
+        let mut keep = from_the_first_other(f);
+        self.step(Step::here("skip_while"), move |value| {
+            Ok(value.filter(&mut keep))
+        })
+    }
+
+    /// Leaves out a record that is equal to one of the last `count` different ones, like
+    /// [`Pipeline::unique`](crate::Pipeline::unique).
+    ///
+    /// # Panics
+    ///
+    /// If the count is 0.
+    #[track_caller]
+    pub fn unique(self, count: usize) -> Handle<'g, T>
+    where
+        T: Eq + Hash,
+    {
+        let mut is_new = not_among_the_last(count);
+        self.step(Step::here("unique"), move |value| {
+            Ok(value.filter(&mut is_new))
+        })
     }
 
     /// Keeps a state, updates it with each record and sends the new value.
@@ -506,6 +582,9 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
 
 /// The records of each group in a graph, from [`Handle::group_by`]. The next step is still to be
 /// said.
+///
+/// Unlike a [`Handle`], it can be used only once, and that step takes it. For two steps, call
+/// `group_by` twice, or use the result of the first step again.
 #[must_use = "the next step says what to do with each group"]
 pub struct GroupHandle<'g, G, T> {
     /// Each record with its group and the number of the group, counted from 0 in the order in which

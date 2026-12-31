@@ -77,6 +77,23 @@ fn a_step_that_leaves_out_every_record() {
         let skipped = source.graph(|x| x.try_map(fail).on_error(|_| Ok(None)));
         gives_way("on_error in a graph", skipped, &taken);
 
+        let (source, taken) = endless(|x| x);
+        gives_way(
+            "filter_map",
+            source.pipeline().filter_map(|_| None::<()>),
+            &taken,
+        );
+
+        let (source, taken) = endless(|x| x);
+        gives_way("skip", source.pipeline().skip(usize::MAX), &taken);
+
+        let (source, taken) = endless(|x| x);
+        gives_way("skip_while", source.pipeline().skip_while(|_| true), &taken);
+
+        let (source, taken) = endless(|_| 1);
+        let known = stream::iter([1]).chain(source).pipeline();
+        gives_way("unique", known.unique(1).skip(1), &taken);
+
         let (source, taken) = endless(|_| [0; 0]);
         gives_way("flatten", source.pipeline().flatten(), &taken);
 
@@ -134,6 +151,25 @@ fn a_source_that_sends_only_signals() {
         gives_way("merge, left", source.merge(empty()).into_events(), &taken);
         let (source, taken) = signals();
         gives_way("merge, right", empty().merge(source).into_events(), &taken);
+    });
+}
+
+/// Signals that say nothing new, or that do not count.
+#[test]
+fn signals_without_a_result() {
+    within_limit(|| {
+        let signals = || endless(|_| Event::<i32, i32>::CompleteTo(1));
+        let (second, taken) = signals();
+        let first = potok::from_events(stream::iter([Event::CompleteTo(1)]));
+        let mut both = first.concat(potok::from_events(second)).into_events();
+        let first = both.poll_next_unpin(&mut Context::from_waker(noop_waker_ref()));
+        assert!(matches!(first, Poll::Ready(Some(Ok(Event::CompleteTo(1))))));
+        gives_way("concat", both, &taken);
+
+        let (other, taken) = signals();
+        let quiet = stream::pending::<i32>().pipeline();
+        let until = quiet.take_until(potok::from_events(other));
+        gives_way("take_until", until, &taken);
     });
 }
 

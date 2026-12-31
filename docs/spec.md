@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 18 · 31 December 2026**
+**Draft 19 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -148,7 +148,15 @@ The calls of `map_async` run in the task that reads the pipeline, so they go on 
 | `take_while`, `skip_while` | The same, by condition. |
 | `take_until` | Records until another stream sends something. |
 | `changes` | Leaves out a record that is equal to the previous one. |
-| `unique(n)` | Leaves out a record that is among the last `n` different ones. |
+| `unique(n)` | Leaves out a record that is equal to one of the last `n` different records of the input. |
+
+`unique` also counts the records that it leaves out. With `unique(2)`, the input `a b a c a` gives `a b c`,
+because the last two different records before the final `a` are `a` and `c`.
+
+The first record of the other stream ends `take_until`. A `CompleteTo` does not. If the other stream ends
+without a record, the main one goes on to its own end. If it fails, the result ends with that error. If both
+have something ready, the other stream goes first. The result depends on the order of arrival, so it can differ
+between runs.
 
 A branch of a graph cannot end alone, so `take`, `take_while` and `take_until` are not available there.
 
@@ -375,8 +383,9 @@ When streams are combined, the result has a key only if its order is the order o
 - `merge` keeps the key of each record. `join_as_of` keeps the key of the main input, and a pair from
   `join_within` has the later of its two times.
 - `with_latest_from` and `zip_latest` keep the key of the main input.
-- `concat` keeps the keys and the signals. The second input must go on where the first one stopped. A record that
-  goes back in time there is an error like any other.
+- `concat` keeps the keys and the signals. The second input must go on where the first one stopped. A record
+  that goes back in time there is an error like any other. A signal of the second input that says nothing new is
+  left out: one at or before the last signal, or before the last record.
 - `union` and `combine_latest` follow the order of arrival, and `zip` pairs records of different times, so their
   result has no key. `keyed` can name one again if the records are in order.
 

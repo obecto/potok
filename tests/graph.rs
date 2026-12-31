@@ -262,6 +262,9 @@ enum Node {
     Groups(usize, i64),
     Chunk(usize, usize),
     Last(usize, usize),
+    Skip(usize, usize),
+    /// Leaves out what is among the last different ones.
+    New(usize, usize),
     Join(usize, usize),
     Follow(usize, usize),
 }
@@ -274,6 +277,8 @@ fn node() -> impl Strategy<Value = Node> {
         (any::<usize>(), 1_i64..4).prop_map(|(at, by)| Node::Groups(at, by)),
         (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Chunk(at, size)),
         (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Last(at, size)),
+        (any::<usize>(), 0_usize..5).prop_map(|(at, count)| Node::Skip(at, count)),
+        (any::<usize>(), 1_usize..4).prop_map(|(at, count)| Node::New(at, count)),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Join(a, b)),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Follow(a, b)),
     ]
@@ -315,6 +320,14 @@ fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
             }
             Node::Chunk(from, size) => at(from).chunks(*size).map(|chunk| mix(&chunk)),
             Node::Last(from, size) => at(from).sliding(*size).map(|last| mix(&last)),
+            Node::Skip(from, count) => at(from).skip(*count),
+            // Without the position, because no two values would be equal with it.
+            Node::New(from, count) => {
+                let values = at(from).map(|(x, _)| x % 4).unique(*count);
+                values
+                    .combine_latest(at(from))
+                    .map(|(x, (_, record))| (x, record))
+            }
             Node::Join(a, b) => at(a)
                 .combine_latest(at(b))
                 .map(|((a, i), (b, j))| ((a * 7 + b) % 1000, i.max(j))),
@@ -364,6 +377,24 @@ fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
                     lists[count].push(value);
                     let first = lists[count].len().checked_sub(*size)?;
                     Some(mix(&lists[count][first..]))
+                }),
+                Node::Skip(from, first) => new[from % count].filter(|_| {
+                    sums[count] += 1;
+                    sums[count] > *first as i64
+                }),
+                Node::New(from, size) => new[from % count].map(|(x, r)| {
+                    // All values that the step has had so far, and the latest one it let through.
+                    let mut last: Vec<i64> = Vec::new();
+                    for (y, _) in lists[count].iter().rev() {
+                        if !last.contains(y) && last.len() < *size {
+                            last.push(*y);
+                        }
+                    }
+                    lists[count].push((x % 4, r));
+                    if !last.contains(&(x % 4)) {
+                        sums[count] = x % 4;
+                    }
+                    (sums[count], r)
                 }),
                 Node::Join(a, b) | Node::Follow(a, b) => {
                     let (a, b) = (a % count, b % count);

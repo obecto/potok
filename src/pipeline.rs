@@ -236,6 +236,27 @@ where
         })
     }
 
+    /// Changes each record, and leaves out those for which the function returns `None`.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let lines = futures::stream::iter(["19", "no signal", "26"]).pipeline();
+    /// let celsius = lines.filter_map(|line| line.parse::<i32>().ok());
+    /// assert_eq!(celsius.try_collect::<Vec<_>>().await?, [19, 26]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn filter_map<U>(
+        self,
+        mut f: impl FnMut(T) -> Option<U>,
+    ) -> Pipeline<impl Source<Key = K, Record = U>> {
+        self.each(Step::here("filter_map"), move |_, value| Ok(f(value)))
+    }
+
     /// Keeps a state, updates it with each record and sends the new value.
     ///
     /// ```
@@ -351,7 +372,9 @@ where
     /// Splits the stream into branches and brings them together again.
     ///
     /// The closure gets a [`Handle`] to the input. Each step on a handle gives a new handle, and
-    /// any handle can be used more than once. The one that the closure returns is the output.
+    /// any handle can be used more than once. The one that the closure returns is the output. Only
+    /// [`group_by`](Handle::group_by) gives something else: a [`GroupHandle`](crate::GroupHandle),
+    /// which can be used once.
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -843,7 +866,7 @@ where
     }
 
     /// The common form of all steps that turn a record into at most one other.
-    fn each<U>(
+    pub(crate) fn each<U>(
         self,
         step: Step,
         f: impl FnMut(&K, T) -> Result<Option<U>, Error>,
@@ -1104,6 +1127,11 @@ pub(crate) struct Fused<S>(Option<S>);
 impl<S> Fused<S> {
     pub(crate) fn new(source: S) -> Self {
         Self(Some(source))
+    }
+
+    /// Drops the source. The stream has ended then.
+    pub(crate) fn close(&mut self) {
+        self.0 = None;
     }
 }
 

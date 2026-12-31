@@ -36,6 +36,7 @@
 mod buffer;
 mod chunks;
 mod combine;
+mod concat;
 mod error;
 mod event;
 mod function;
@@ -46,6 +47,7 @@ mod list;
 mod merge;
 mod pipeline;
 mod runtime;
+mod select;
 mod sort;
 mod time;
 mod turn;

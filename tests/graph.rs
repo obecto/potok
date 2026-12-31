@@ -414,8 +414,9 @@ fn build<'g, K: Key>(input: Handle<'g, K, Value>, nodes: &[Node]) -> Handle<'g, 
 }
 
 /// The same graph written as a plain loop over full tables of "new" and "latest" values. After the
-/// last record it goes round once more, for the unfinished chunks.
-fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
+/// last record it goes round once more, for the unfinished chunks. Each result has the position of the
+/// record that brought it, and those of the last round have the position of the last record.
+fn expected(input: &[i64], nodes: &[Node]) -> Vec<(usize, Value)> {
     let mut latest: Vec<Option<Value>> = vec![None; nodes.len() + 1];
     let mut sums = vec![0_i64; nodes.len() + 1];
     let mut lists: Vec<Vec<Value>> = vec![vec![]; nodes.len() + 1];
@@ -482,7 +483,8 @@ fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
             new.push(value);
             latest[count] = value.or(latest[count]);
         }
-        out.extend(new[nodes.len()]);
+        let position = record.min(input.len().saturating_sub(1));
+        out.extend(new[nodes.len()].map(|value| (position, value)));
     }
     out
 }
@@ -496,9 +498,11 @@ proptest! {
         let records: Vec<Value> = input.iter().copied().zip(0..).collect();
         let expected = expected(&input, &nodes);
         let result = stream::iter(records.clone()).pipeline().graph(|n| build(n, &nodes));
-        prop_assert_eq!(collect(result).unwrap(), expected.clone());
+        let values: Vec<Value> = expected.iter().map(|(_, value)| *value).collect();
+        prop_assert_eq!(collect(result).unwrap(), values);
         let result = stream::iter(records).keyed(|x| x.1).graph(|n| build(n, &nodes));
-        prop_assert_eq!(collect(result).unwrap(), expected);
+        let with_keys: Vec<_> = expected.into_iter().map(|(k, x)| Event::Record(k, x)).collect();
+        prop_assert_eq!(collect(result.into_events()).unwrap(), with_keys);
     }
 
     /// Not only the same items, but in the same order with the calls of the iterators.

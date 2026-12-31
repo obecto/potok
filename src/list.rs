@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 
 use crate::error::Step;
 use crate::event::{Event, EventResult, Key, Unkeyed};
+use crate::last_time::LastTime;
 use crate::merge::Merge;
 use crate::pipeline::{Fused, Pipeline};
 use crate::watch::{Source, Steps};
@@ -127,6 +128,11 @@ where
         }
         steps.add(self.step);
     }
+
+    fn last_time(&self) -> LastTime<K> {
+        let root = self.root.as_ref();
+        root.map_or_else(LastTime::none, Source::last_time)
+    }
 }
 
 impl<S, K, T> Source for Node<S, K, T>
@@ -142,6 +148,13 @@ where
         match self {
             Self::Input(_, input) => input.list(steps),
             Self::Merge(merge) => merge.list_inputs(steps),
+        }
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        match self {
+            Self::Input(_, input) => input.last_time(),
+            Self::Merge(merge) => merge.last_time(),
         }
     }
 }

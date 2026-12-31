@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::{EarlyEnd, LastTime};
 use crate::pipeline::Fused;
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
@@ -26,6 +27,7 @@ pub(crate) struct JoinAsOf<S, R, K, A, B> {
     latest: Option<B>,
     /// The last item of the other input that is not in `latest`.
     next: Option<Next<K, B>>,
+    early_end: EarlyEnd<K>,
     turn: Turn,
     step: Step,
 }
@@ -39,11 +41,13 @@ enum Next<K, B> {
 
 impl<S, R, K, A, B> JoinAsOf<S, R, K, A, B>
 where
+    S: Source<Key = K, Record = A>,
     R: Source<Key = K, Record = B>,
     K: Ord + Key,
 {
     pub(crate) fn new(main: Fused<S>, other: Fused<R>, step: Step) -> Self {
         Self {
+            early_end: EarlyEnd::new(main.last_time()),
             main,
             other,
             time: None,
@@ -132,7 +136,10 @@ where
                 }
                 // No result is possible any more. Asked only now, this does not depend on whether
                 // the end or the next signal of the main input comes first.
-                Some(Next::Ended) if this.latest.is_none() => return Poll::Ready(None),
+                Some(Next::Ended) if this.latest.is_none() => {
+                    this.early_end.end_at(this.time.take());
+                    return Poll::Ready(None);
+                }
                 next => this.next = next,
             }
             let (Some(key), Some(value)) = (this.time.clone(), this.waiting.take()) else {
@@ -161,5 +168,9 @@ where
         self.main.list(steps);
         self.other.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.early_end.last_time()
     }
 }

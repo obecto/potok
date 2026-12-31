@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult};
 use crate::group::PerGroup;
+use crate::last_time::LastTime;
 use crate::pipeline::{Fused, Pipeline};
 use crate::time::{Time, exactly_later};
 use crate::turn::Turn;
@@ -24,8 +25,8 @@ pub struct Window<K, V> {
     pub end: K,
     /// What the program keeps of the records.
     pub value: V,
-    /// Whether the time went on to the end of the window. It is `false` only if the input ended
-    /// before that.
+    /// Whether the input came to the end of the window, with a record or a signal for that time or
+    /// later. A record counts even if a step before the window left it out.
     pub is_complete: bool,
 }
 
@@ -88,6 +89,7 @@ pub struct Summary<K: Time, T, E, F> {
     /// Set if a record can belong to several windows.
     copy: Option<CopyOf<T>>,
     add: F,
+    last_time: LastTime<K>,
     step: Step,
 }
 
@@ -107,7 +109,9 @@ where
             } if open.windows.is_empty() => {
                 let start = open.next.as_ref()?;
                 // A period whose end does not fit in the type is never over.
-                Some((start, start.later(length)?))
+                let end = start.later(length)?;
+                // After the end of the input, the time does not go on to later ones.
+                (!self.last_time.is_before(&end)).then_some((start, end))
             }
             _ => None,
         }
@@ -119,12 +123,15 @@ where
     /// memory.
     fn pop_due(&self, open: &mut Open<K, V>, time: &K) -> Result<Option<Window<K, V>>, ErrorKind> {
         if let Some(first) = open.windows.front() {
-            let is_due = first.end <= *time;
-            return Ok(if is_due {
-                open.windows.pop_front()
-            } else {
-                None
-            });
+            if first.end > *time {
+                return Ok(None);
+            }
+            let window = open.windows.pop_front();
+            return Ok(window.map(|window| Window {
+                // The time can be the end of another window that was cut short.
+                is_complete: !self.last_time.is_before(&window.end),
+                ..window
+            }));
         }
         let (Shape::Periods { length, step, .. }, Some((start, end))) =
             (&self.shape, self.next_empty(open))
@@ -301,8 +308,9 @@ where
     ///
     /// A window comes out with the first record at or after its end, or with a
     /// [`CompleteTo`](Event::CompleteTo) for its end or later. When the input ends, any windows that
-    /// are still open come out too, and their `is_complete` is `false`. After an error, unfinished
-    /// windows do not come out.
+    /// are still open come out too. Their `is_complete` is `false`, unless the input came to their end
+    /// with a record that a step before the window left out. After an error, unfinished windows do not
+    /// come out.
     ///
     /// A period without records gives no window, unless [`with_empty`](Windows::with_empty) asks for
     /// it.
@@ -394,6 +402,8 @@ pub trait WindowInput {
     /// What comes out for a window with this value: the window, or its group together with it.
     type Result<V>;
 
+    fn last_time(&self) -> LastTime<Self::Key>;
+
     fn summarize<V, E, F>(
         self,
         summary: Summary<Self::Key, Self::Record, E, F>,
@@ -412,6 +422,10 @@ where
     type Record = T;
     type Result<V> = Window<K, V>;
 
+    fn last_time(&self) -> LastTime<K> {
+        Pipeline::last_time(self)
+    }
+
     fn summarize<V, E, F>(
         self,
         summary: Summary<K, T, E, F>,
@@ -425,6 +439,7 @@ where
             summary,
             open: Open::new(),
             next: None,
+            end: None,
             ended: false,
             turn: Turn::default(),
         })
@@ -605,11 +620,13 @@ where
             step: self.step,
             with_empty: self.with_empty,
         };
+        let last_time = self.input.last_time();
         self.input.summarize(Summary {
             shape,
             empty,
             copy: self.copy,
             add,
+            last_time,
             step: self.place,
         })
     }
@@ -670,11 +687,13 @@ where
         empty: impl Fn() -> A,
         add: impl FnMut(&mut A, T) -> Result<(), ErrorKind>,
     ) -> Pipeline<impl Source<Key = K, Record = I::Result<A>>> {
+        let last_time = self.input.last_time();
         self.input.summarize(Summary {
             shape: Shape::Session { gap: self.gap },
             empty,
             copy: None,
             add,
+            last_time,
             step: self.place,
         })
     }
@@ -699,6 +718,8 @@ struct Summarized<S, K: Time, T, V, E, F> {
     open: Open<K, V>,
     /// The last item that was read, until the windows before it have gone on.
     next: Option<Event<K, T>>,
+    /// The last time of the input, when it has ended.
+    end: Option<K>,
     ended: bool,
     turn: Turn,
 }
@@ -719,10 +740,11 @@ where
         let step = this.summary.step;
         let record = |window: Window<K, V>| Ok(Event::Record(window.end.clone(), window));
         loop {
-            if this.ended {
-                return Poll::Ready(this.open.pop_unfinished().map(record));
-            }
-            if let Some(Event::Record(time, _) | Event::CompleteTo(time)) = &this.next {
+            let time = match &this.next {
+                Some(Event::Record(time, _) | Event::CompleteTo(time)) => Some(time),
+                None => this.end.as_ref(),
+            };
+            if let Some(time) = time {
                 match this.summary.pop_due(&mut this.open, time) {
                     Ok(None) => {}
                     Ok(Some(window)) => return Poll::Ready(Some(record(window))),
@@ -731,6 +753,9 @@ where
                         return Poll::Ready(Some(Err(error)));
                     }
                 }
+            }
+            if this.ended {
+                return Poll::Ready(this.open.pop_unfinished().map(record));
             }
             match this.next.take() {
                 Some(Event::Record(key, value)) => {
@@ -748,7 +773,10 @@ where
             match ready!(this.source.poll_next_unpin(cx)) {
                 Some(Ok(event)) => this.next = Some(event),
                 Some(Err(error)) => return Poll::Ready(Some(Err(error))),
-                None => this.ended = true,
+                None => {
+                    this.ended = true;
+                    this.end = this.summary.last_time.get().flatten();
+                }
             }
         }
     }
@@ -767,5 +795,9 @@ where
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
         steps.add(self.summary.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.summary.last_time.clone()
     }
 }

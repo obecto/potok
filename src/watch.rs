@@ -7,6 +7,7 @@ use futures_core::Stream;
 
 use crate::error::Step;
 use crate::event::{EventResult, Key};
+use crate::last_time::LastTime;
 
 /// The stream inside a [`Pipeline`](crate::Pipeline).
 ///
@@ -36,6 +37,13 @@ pub trait Source:
     /// Adds the steps up to this one, from the inputs to the output.
     #[doc(hidden)]
     fn list(&self, steps: &mut Steps);
+
+    /// How far the input came before it ended. A step passes on what its input says, unless its keys
+    /// are others.
+    #[doc(hidden)]
+    fn last_time(&self) -> LastTime<Self::Key> {
+        LastTime::unknown()
+    }
 }
 
 /// The steps found so far. Its name is not public, so only potok can implement [`Source`].

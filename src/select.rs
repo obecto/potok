@@ -8,8 +8,10 @@ use std::task::{Context, Poll, ready};
 use futures_core::Stream;
 use futures_util::StreamExt;
 
+use crate::chunks::keep_later;
 use crate::error::Step;
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::{EarlyEnd, LastTime};
 use crate::pipeline::{Fused, Pipeline};
 use crate::watch::{Source, Steps};
 
@@ -44,8 +46,7 @@ where
             left -= 1;
             if left == 0 { Keep::Last } else { Keep::Yes }
         };
-        let step = Step::here("take");
-        Pipeline::new(Take { source, keep, step })
+        Pipeline::new(Take::new(source, keep, Step::here("take")))
     }
 
     /// Ends the stream at the first record that does not match. That record is left out.
@@ -66,11 +67,8 @@ where
         self,
         mut f: impl FnMut(&T) -> bool,
     ) -> Pipeline<impl Source<Key = K, Record = T>> {
-        Pipeline::new(Take {
-            source: self.into_fused(),
-            keep: move |value: &T| if f(value) { Keep::Yes } else { Keep::No },
-            step: Step::here("take_while"),
-        })
+        let keep = move |value: &T| if f(value) { Keep::Yes } else { Keep::No };
+        Pipeline::new(Take::new(self.into_fused(), keep, Step::here("take_while")))
     }
 
     /// Ends the stream when another one sends its first record.
@@ -80,6 +78,9 @@ where
     /// end: this stream then goes on to its own end. An error of the other stream ends this one.
     ///
     /// It responds to the order of arrival, so the result can differ between runs.
+    ///
+    /// It copies the key of each record and keeps the last copy, so a key that is costly to copy makes
+    /// this step slower.
     ///
     /// ```
     /// use futures::{StreamExt, TryStreamExt, channel::mpsc};
@@ -102,9 +103,12 @@ where
     where
         R: Source<Key = K2>,
     {
+        let source = self.into_fused();
         Pipeline::new(TakeUntil {
-            source: self.into_fused(),
+            early_end: EarlyEnd::new(source.last_time()),
+            source,
             other,
+            last: None,
             step: Step::here("take_until"),
         })
     }
@@ -242,15 +246,27 @@ enum Keep {
     No,
 }
 
-struct Take<S, F> {
+struct Take<S, K, F> {
     source: Fused<S>,
     keep: F,
+    early_end: EarlyEnd<K>,
     step: Step,
 }
 
-impl<S: Unpin, F> Unpin for Take<S, F> {}
+impl<S: Source<Key = K>, K: Key, F> Take<S, K, F> {
+    fn new(source: Fused<S>, keep: F, step: Step) -> Self {
+        Self {
+            early_end: EarlyEnd::new(source.last_time()),
+            source,
+            keep,
+            step,
+        }
+    }
+}
 
-impl<S, F, K, T> Stream for Take<S, F>
+impl<S: Unpin, K, F> Unpin for Take<S, K, F> {}
+
+impl<S, F, K, T> Stream for Take<S, K, F>
 where
     S: Source<Key = K, Record = T>,
     F: FnMut(&T) -> Keep,
@@ -260,18 +276,24 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = ready!(self.source.poll_next_unpin(cx));
-        if let Some(Ok(Event::Record(_, value))) = &item {
+        if let Some(Ok(Event::Record(key, value))) = &item {
             match (self.keep)(value) {
                 Keep::Yes => {}
-                Keep::Last => self.source.close(),
-                Keep::No => return Poll::Ready(None),
+                Keep::Last => {
+                    self.early_end.end_at(Some(key.clone()));
+                    self.source.close();
+                }
+                Keep::No => {
+                    self.early_end.end_at(Some(key.clone()));
+                    return Poll::Ready(None);
+                }
             }
         }
         Poll::Ready(item)
     }
 }
 
-impl<S, F, K, T> Source for Take<S, F>
+impl<S, F, K, T> Source for Take<S, K, F>
 where
     S: Source<Key = K, Record = T>,
     F: FnMut(&T) -> Keep,
@@ -284,16 +306,25 @@ where
         self.source.list(steps);
         steps.add(self.step);
     }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.early_end.last_time()
+    }
 }
 
-struct TakeUntil<S, R> {
+struct TakeUntil<S, R, K> {
     source: Fused<S>,
     /// The stream that can end this one.
     other: Pipeline<R>,
+    /// The latest time so far.
+    last: Option<K>,
+    early_end: EarlyEnd<K>,
     step: Step,
 }
 
-impl<S, R, K, K2, T> Stream for TakeUntil<S, R>
+impl<S: Unpin, R: Unpin, K> Unpin for TakeUntil<S, R, K> {}
+
+impl<S, R, K, K2, T> Stream for TakeUntil<S, R, K>
 where
     S: Source<Key = K, Record = T>,
     R: Source<Key = K2>,
@@ -304,7 +335,10 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         match this.other.poll_record(cx) {
-            Poll::Ready(Some(Ok(_))) => return Poll::Ready(None),
+            Poll::Ready(Some(Ok(_))) => {
+                this.early_end.end_at(this.last.take());
+                return Poll::Ready(None);
+            }
             Poll::Ready(Some(Err(error))) => {
                 // Its key is a time of the other stream, not one of the result.
                 return Poll::Ready(Some(Err(error.without_place())));
@@ -312,11 +346,15 @@ where
             // The other stream may also have ended. Then this one goes on to its own end.
             Poll::Ready(None) | Poll::Pending => {}
         }
-        this.source.poll_next_unpin(cx)
+        let item = ready!(this.source.poll_next_unpin(cx));
+        if let Some(Ok(Event::Record(key, _) | Event::CompleteTo(key))) = &item {
+            keep_later(&mut this.last, key.clone());
+        }
+        Poll::Ready(item)
     }
 }
 
-impl<S, R, K, K2, T> Source for TakeUntil<S, R>
+impl<S, R, K, K2, T> Source for TakeUntil<S, R, K>
 where
     S: Source<Key = K, Record = T>,
     R: Source<Key = K2>,
@@ -329,5 +367,9 @@ where
         self.source.list(steps);
         self.other.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.early_end.last_time()
     }
 }

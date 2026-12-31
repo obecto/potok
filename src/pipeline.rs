@@ -12,6 +12,7 @@ use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::graph::{Graph, Handle};
 use crate::join::JoinAsOf;
+use crate::last_time::{LastTime, Note};
 use crate::merge::Merge;
 use crate::runtime::Runtime;
 use crate::sort::Sorted;
@@ -145,6 +146,13 @@ impl<S> Pipeline<S> {
 
     pub(crate) fn into_fused(self) -> Fused<S> {
         self.events
+    }
+
+    pub(crate) fn last_time(&self) -> LastTime<S::Key>
+    where
+        S: Source,
+    {
+        self.events.last_time()
     }
 
     /// Changes the last step. A pipeline that has already ended has no step left, and stays at its
@@ -1116,6 +1124,10 @@ impl<K: Key, T> Source for Boxed<'_, K, T> {
     fn list(&self, steps: &mut Steps) {
         self.0.list(steps);
     }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.0.last_time()
+    }
 }
 
 /// Drops its source at the end or at the first error, and sends nothing after that.
@@ -1145,12 +1157,19 @@ where
         let Some(source) = &mut self.0 else {
             return Poll::Ready(None);
         };
-        // Unwrapping and rebuilding `Poll` here can make the compiler copy large records.
-        let item = source.poll_next_unpin(cx);
-        if matches!(item, Poll::Ready(None | Some(Err(_)))) {
-            self.0 = None;
+        // Records go on as they are. Unwrapping and rebuilding them, or keeping the item while the
+        // source is dropped, can make the compiler copy every one of them.
+        match source.poll_next_unpin(cx) {
+            Poll::Ready(None) => {
+                self.close();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                self.close();
+                Poll::Ready(Some(Err(error)))
+            }
+            item => item,
         }
-        item
     }
 }
 
@@ -1162,6 +1181,11 @@ impl<S: Source> Source for Fused<S> {
         if let Some(source) = &self.0 {
             source.list(steps);
         }
+    }
+
+    fn last_time(&self) -> LastTime<S::Key> {
+        let source = self.0.as_ref();
+        source.map_or_else(LastTime::none, Source::last_time)
     }
 }
 
@@ -1186,6 +1210,10 @@ impl<S: Source> Source for Named<S> {
 
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
+    }
+
+    fn last_time(&self) -> LastTime<S::Key> {
+        self.source.last_time()
     }
 }
 
@@ -1237,6 +1265,10 @@ where
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.source.last_time()
     }
 }
 
@@ -1374,6 +1406,10 @@ where
         self.source.list(steps);
         steps.add(self.step);
     }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.source.last_time()
+    }
 }
 
 struct Flatten<S, K, T: IntoIterator> {
@@ -1427,6 +1463,10 @@ where
         self.source.list(steps);
         steps.add(self.step);
     }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.source.last_time()
+    }
 }
 
 /// Gives the records of a pipeline a key.
@@ -1475,6 +1515,8 @@ struct InOrder<S, K> {
     step: Step,
     last: Option<K>,
     complete: Option<K>,
+    /// The later one of both, when the input has ended.
+    last_time: Note<K>,
 }
 
 impl<S, K> InOrder<S, K> {
@@ -1484,6 +1526,7 @@ impl<S, K> InOrder<S, K> {
             step,
             last: None,
             complete: None,
+            last_time: Note::default(),
         }
     }
 }
@@ -1501,7 +1544,12 @@ where
         let this = &mut *self;
         let event = match ready!(this.source.poll_next_unpin(cx)) {
             Some(Ok(event)) => event,
-            other => return Poll::Ready(other),
+            Some(Err(error)) => return Poll::Ready(Some(Err(error))),
+            None => {
+                let last = this.last.take().max(this.complete.take());
+                let _ = this.last_time.set(last);
+                return Poll::Ready(None);
+            }
         };
         let (kind, limit, key) = match &event {
             Event::Record(key, _) if this.complete.as_ref().is_some_and(|c| key <= c) => {
@@ -1538,5 +1586,9 @@ where
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        LastTime::noted(&self.last_time)
     }
 }

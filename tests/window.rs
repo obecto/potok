@@ -11,7 +11,7 @@ use potok::prelude::*;
 use potok::{Error, ErrorKind, Time, Window};
 use proptest::prelude::*;
 use support::clock::Coarse;
-use support::items::{Item, Record, delays, input, read, start};
+use support::items::{Item, Record, delays, input, last_time, left_out, read, start, without};
 use support::{TestRuntime, within_limit};
 
 type Records = Window<u8, Vec<Record>>;
@@ -77,9 +77,15 @@ fn sessions(items: &[Item], gap: u8) -> Vec<Records> {
 }
 
 /// Puts the windows between the items of the input: each before the first item that shows that its
-/// end has come. The records themselves are in the windows.
-fn expected(items: &[Item], windows: Vec<Records>) -> Vec<Item<Records>> {
-    let mut windows = windows.into_iter().peekable();
+/// end has come. The records themselves are in the windows. The input came to its `last` time, which
+/// decides what is complete.
+fn expected(items: &[Item], windows: Vec<Records>, last: u8) -> Vec<Item<Records>> {
+    let windows = windows.into_iter().map(|window| Window {
+        is_complete: window.end <= last,
+        ..window
+    });
+    let windows = windows.filter(|window| window.is_complete || !window.value.is_empty());
+    let mut windows = windows.peekable();
     let mut result = Vec::new();
     for item in items {
         let (time, passes_on) = match item {
@@ -96,12 +102,7 @@ fn expected(items: &[Item], windows: Vec<Records>) -> Vec<Item<Records>> {
         }
         result.extend(passes_on);
     }
-    let rest = windows.filter(|window| !window.value.is_empty());
-    let rest = rest.map(|window| Window {
-        is_complete: false,
-        ..window
-    });
-    result.extend(rest.map(Item::Record));
+    result.extend(windows.map(Item::Record));
     result
 }
 
@@ -112,21 +113,24 @@ proptest! {
     fn windows_give_the_complete_expected_result(
         input in input('a'),
         delays in delays(),
+        left_out in left_out(),
         periods in periods(),
         seed: u64,
     ) {
         let rt = TestRuntime::new(seed);
+        let source = || start(&rt, &input, &delays).filter(|r| !left_out[r.2]).boxed();
         let windows_of = |source| {
             let windows = Pipeline::window(source, periods.length).every(periods.step);
             if periods.with_empty { windows.with_empty() } else { windows }
         };
-        let expected = expected(&input, windows(&input, periods));
+        let seen = without(&input, &left_out);
+        let expected = expected(&seen, windows(&seen, periods), last_time(&input));
 
-        let all = windows_of(start(&rt, &input, &delays).boxed()).records(100);
+        let all = windows_of(source()).records(100);
         prop_assert_eq!(read(&rt, all, |window| window.end), expected.clone());
 
         // The running value sees the same records in the same order.
-        let running = windows_of(start(&rt, &input, &delays).boxed());
+        let running = windows_of(source());
         let running = running.accumulate(Vec::new(), |all, record| all.push(record));
         prop_assert_eq!(read(&rt, running, |window| window.end), expected);
     }
@@ -135,18 +139,60 @@ proptest! {
     fn sessions_give_the_complete_expected_result(
         input in input('a'),
         delays in delays(),
+        left_out in left_out(),
         gap in 1_u8..6,
         seed: u64,
     ) {
         let rt = TestRuntime::new(seed);
-        let expected = expected(&input, sessions(&input, gap));
+        let source = || start(&rt, &input, &delays).filter(|r| !left_out[r.2]);
+        let seen = without(&input, &left_out);
+        let expected = expected(&seen, sessions(&seen, gap), last_time(&input));
 
-        let all = start(&rt, &input, &delays).session(gap).records(100);
+        let all = source().session(gap).records(100);
         prop_assert_eq!(read(&rt, all, |window| window.end), expected.clone());
 
-        let running = start(&rt, &input, &delays).session(gap);
+        let running = source().session(gap);
         let running = running.accumulate(Vec::new(), |all, record| all.push(record));
         prop_assert_eq!(read(&rt, running, |window| window.end), expected);
+    }
+
+    /// The windows inside have keys that the input never came to, if its end cut them short.
+    #[test]
+    fn windows_of_windows_give_the_complete_expected_result(
+        input in input('a'),
+        delays in delays(),
+        left_out in left_out(),
+        inner in periods(),
+        outer in periods(),
+        seed: u64,
+    ) {
+        let rt = TestRuntime::new(seed);
+        let last = last_time(&input);
+        let seen = without(&input, &left_out);
+        let mut position = 0;
+        let seen: Vec<_> = expected(&seen, windows(&seen, inner), last).into_iter().map(|item| {
+            match item {
+                Item::Record(window) => {
+                    position += 1;
+                    Item::Record((window.end, 'w', position))
+                }
+                Item::Complete(time) => Item::Complete(time),
+                Item::Failed(name, time) => Item::Failed(name, time),
+            }
+        }).collect();
+        let expected = expected(&seen, windows(&seen, outer), last);
+
+        let source = start(&rt, &input, &delays).filter(|r| !left_out[r.2]).boxed();
+        let windows = source.window(inner.length).every(inner.step);
+        let windows = if inner.with_empty { windows.with_empty() } else { windows };
+        let mut position = 0;
+        let windows = windows.accumulate((), |_, _| ()).map(|window| {
+            position += 1;
+            (window.end, 'w', position)
+        });
+        let windows = windows.window(outer.length).every(outer.step);
+        let windows = if outer.with_empty { windows.with_empty() } else { windows };
+        prop_assert_eq!(read(&rt, windows.records(100), |window| window.end), expected);
     }
 
     /// The result can go into a step that works by time.

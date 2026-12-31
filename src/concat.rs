@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use crate::chunks::keep_later;
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::LastTime;
 use crate::pipeline::{Fused, Pipeline};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
@@ -138,5 +139,11 @@ where
         self.first.list(steps);
         self.second.list(steps);
         steps.add(self.step);
+    }
+
+    /// The second stream decides, unless it had nothing at all.
+    fn last_time(&self) -> LastTime<K> {
+        let (first, second) = (self.first.last_time(), self.second.last_time());
+        first.of_both(second, |first, second| second.or(first))
     }
 }

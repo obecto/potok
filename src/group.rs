@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 use crate::chunks::{keep_later, push_last};
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::LastTime;
 use crate::pipeline::{Fused, Pipeline};
 use crate::time::{Time, exactly_later_or_never};
 use crate::turn::Turn;
@@ -266,8 +267,10 @@ where
         self,
         each: P,
     ) -> Pipeline<impl Source<Key = K, Record = (G, P::Output)>> {
+        let source = self.input.into_fused();
         Pipeline::new(Grouped {
-            source: self.input.into_fused(),
+            last_time: source.last_time(),
+            source,
             group: self.group,
             capacity: self.capacity,
             idle: self.idle,
@@ -280,6 +283,7 @@ where
             next: None,
             signal: None,
             last: None,
+            end: None,
             ending: None,
             unfinished: BTreeMap::new(),
             turn: Turn::default(),
@@ -297,6 +301,10 @@ where
     type Key = K;
     type Record = T;
     type Result<V> = (G, Window<K, V>);
+
+    fn last_time(&self) -> LastTime<K> {
+        self.input.last_time()
+    }
 
     fn summarize<V, E, A>(
         self,
@@ -489,6 +497,7 @@ struct Group<K, A> {
 /// `group_by` together with the step after it.
 struct Grouped<S, K, T, F, G, P: PerGroup<K, T>> {
     source: Fused<S>,
+    last_time: LastTime<K>,
     group: F,
     capacity: usize,
     idle: Option<IdleEnd<K>>,
@@ -509,7 +518,9 @@ struct Grouped<S, K, T, F, G, P: PerGroup<K, T>> {
     signal: Option<K>,
     /// The latest time of a record or a result.
     last: Option<K>,
-    /// Set when the input has ended: the groups that have not been looked at since then.
+    /// Set when the input has ended: its last time, until everything that is due up to it has gone on.
+    end: Option<Option<K>>,
+    /// Set after that: the groups that have not been looked at since then.
     ending: Option<hash_map::IntoIter<G, Group<K, P::State>>>,
     /// The groups that still hold something at the end, in the order of their results.
     unfinished: BTreeMap<(Moment<K>, u64), (G, P::State)>,
@@ -654,6 +665,22 @@ where
                 let last = last.or_else(|| this.signal.take().map(Event::CompleteTo));
                 return Poll::Ready(last.map(Ok));
             }
+            if let Some(end) = this.end.take() {
+                let result = match &end {
+                    Some(time) => this.pop_due(time)?,
+                    None => None,
+                };
+                let Some(result) = result else {
+                    this.ending = Some(std::mem::take(&mut this.groups).into_iter());
+                    continue;
+                };
+                this.end = Some(end);
+                if result.is_some() {
+                    return Poll::Ready(result.map(Ok));
+                }
+                ready!(this.turn.poll_go_on(cx));
+                continue;
+            }
             if let Some(item) = this.next.take() {
                 let (Event::Record(time, _) | Event::CompleteTo(time)) = &item;
                 if matches!(item, Event::Record(..)) {
@@ -688,7 +715,7 @@ where
             match ready!(this.source.poll_next_unpin(cx)) {
                 Some(Ok(event)) => this.next = Some(event),
                 Some(Err(error)) => return Poll::Ready(Some(Err(error))),
-                None => this.ending = Some(std::mem::take(&mut this.groups).into_iter()),
+                None => this.end = Some(this.last_time.get().flatten()),
             }
         }
     }
@@ -709,5 +736,9 @@ where
         self.source.list(steps);
         steps.add(self.place);
         steps.add(self.each.step());
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.last_time.clone()
     }
 }

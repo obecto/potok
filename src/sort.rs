@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::{LastTime, Note};
 use crate::pipeline::{Fused, Pipeline, Records};
 use crate::time::Time;
 use crate::turn::Turn;
@@ -24,6 +25,8 @@ pub struct Sorted<S, K: Time, T, L = fn(T)> {
     end: Option<Option<Error>>,
     /// Receives the records that are too late. Without it they are an error.
     on_late: Option<L>,
+    /// The latest time of the input, when it has ended.
+    last_time: Note<K>,
     turn: Turn,
     step: Step,
 }
@@ -102,6 +105,7 @@ impl<S, K: Time, T> Sorted<S, K, T> {
             next: None,
             end: None,
             on_late: None,
+            last_time: Note::default(),
             turn: Turn::default(),
             step,
         }
@@ -222,6 +226,7 @@ where
             next: sorted.next,
             end: sorted.end,
             on_late: Some(f),
+            last_time: sorted.last_time,
             turn: sorted.turn,
             step: sorted.step,
         })
@@ -290,7 +295,11 @@ where
                     this.next = Some(Event::CompleteTo(key));
                 }
                 Some(Err(error)) => this.end = Some(Some(error)),
-                None => this.end = Some(None),
+                None => {
+                    let last = held.latest.take().max(held.complete.take());
+                    let _ = this.last_time.set(last);
+                    this.end = Some(None);
+                }
             }
         }
     }
@@ -308,5 +317,9 @@ where
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        LastTime::noted(&self.last_time)
     }
 }

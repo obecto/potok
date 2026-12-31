@@ -6,6 +6,7 @@ use futures_util::StreamExt;
 
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::LastTime;
 use crate::pipeline::Fused;
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
@@ -204,5 +205,10 @@ where
     fn list(&self, steps: &mut Steps) {
         self.list_inputs(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        let (left, right) = (&self.left.source, &self.right.source);
+        left.last_time().of_both(right.last_time(), Ord::max)
     }
 }

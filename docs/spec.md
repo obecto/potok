@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 20 · 31 December 2026**
+**Draft 21 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -202,9 +202,12 @@ let totals = payments
 
 - **`records(capacity)` keeps the records**, up to the capacity in each period. One more is an error, because
   waiting would never free any room. **`accumulate` keeps only a running value** and needs no capacity.
-- **The result is a `Window`** with its `start`, its `end`, the `value` and `is_complete`. Only windows that the
-  end of the input cut short are not complete. With `every` there can be several, and they come out in the order
-  of their ends. potok cannot know whether something came before the first record.
+- **The result is a `Window`** with its `start`, its `end`, the `value` and `is_complete`. With `every` there
+  can be several, and they come out in the order of their ends. potok cannot know whether something came before
+  the first record.
+- **A window is complete if the input came to its end** ([section 5](#how-far-the-input-came)). Windows that the
+  end of the input cut short are not complete. They still have their end as their key, although that time never
+  came. A window over such windows is therefore not complete either, and that time brings no empty windows.
 - **A window includes its start but not its end.** A record exactly on the border belongs to the later one.
   Windows start at multiples of the length, or of the step with `every`, counted from the zero of the time
   type. For `SystemTime` that is the Unix epoch. The step cannot be longer than the length, because records
@@ -247,9 +250,10 @@ A group that ended and comes back starts again.
 What a group still holds must not go back in time compared with the other groups:
 
 - **A chunk of a group that ends by `idle`** has the time of that end as its key, which is `d` after the last
-  record of the group.
-- **Chunks that are still filling when the input ends** have the key of the last record of all groups, or of the
-  last result if that is later. A `CompleteTo` waits for the next record of any group.
+  record of the group. This also holds when the input ends, if it came to that time
+  ([section 5](#how-far-the-input-came)).
+- **The other chunks that are still filling when the input ends** have the key of the last record of all groups,
+  or of the last result if that is later. A `CompleteTo` waits for the next record of any group.
 - **A window or a session always comes at its own end.** A group that is idle ends after its last one. Without
   `with_empty`, it does so even if the program sets no `idle`.
 
@@ -420,6 +424,21 @@ A window can close, and a merge can go on, only when no earlier record can come.
 A quiet input holds back the operators that depend on it. An input that can be quiet for long should
 therefore send `CompleteTo` now and then.
 
+### How far the input came
+
+When a stream ends, some windows, sessions and groups with `idle` are still open. They are complete if the input
+came to their end, with a record or a signal for that time or later. A record counts here even if a step on the
+way has left it out, for example `filter`.
+
+- **The input begins where its time is set**: at `keyed`, `sort_by_time` or `from_events`. What a step before
+  that has left out is not known.
+- **If a step ends the stream early**, such as `take`, only the records and signals that reached this step
+  count. For `take_while`, this includes the record at which it stops. What a `buffer` has read ahead does not
+  count, and neither does what an earlier step has left out since. Otherwise the result could depend on speed.
+- **When streams are combined**, `merge` and `join_within` count the input that came furthest. `join_as_of`,
+  `with_latest_from` and `zip_latest` count the main input. `concat` counts the second input, and the first one
+  only if the second ended without any record or signal, also none that was left out.
+
 ### Order
 
 A keyed input must be ordered. A record with a key below the previous one, or at or below the last
@@ -555,6 +574,7 @@ An operator is finished when it passes the checks that apply to it.
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
 | A record that goes back in time | The error names the input and both keys. |
+| Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |

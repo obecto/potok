@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 
 use crate::error::Step;
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::LastTime;
 use crate::pipeline::Fused;
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
@@ -112,5 +113,9 @@ where
     fn list(&self, steps: &mut Steps) {
         self.source.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.source.last_time()
     }
 }

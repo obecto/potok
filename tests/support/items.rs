@@ -125,6 +125,30 @@ pub fn read_with_keys<T>(
     runtime.run(pipeline.into_events().map(item).collect())
 }
 
+/// Which records a step in front leaves out, by their position in the input.
+pub fn left_out() -> impl Strategy<Value = Vec<bool>> {
+    prop_oneof![
+        Just(vec![false; 12]),
+        prop::collection::vec(prop::bool::weighted(0.3), 12)
+    ]
+}
+
+/// The same input without those records.
+pub fn without(items: &[Item], left_out: &[bool]) -> Vec<Item> {
+    let stays = |item: &&Item| !matches!(item, Item::Record(record) if left_out[record.2]);
+    items.iter().filter(stays).cloned().collect()
+}
+
+/// The last time that the input comes to, before anything is left out.
+pub fn last_time(items: &[Item]) -> u8 {
+    let time = |item: &Item| match item {
+        Item::Record(record) => Some(record.0),
+        Item::Complete(time) => Some(*time),
+        Item::Failed(_, time) => *time,
+    };
+    items.iter().filter_map(time).max().unwrap_or(0)
+}
+
 pub fn delays() -> impl Strategy<Value = Vec<u64>> {
     prop::collection::vec(prop_oneof![Just(0), 0_u64..50], 13)
 }

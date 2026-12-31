@@ -19,6 +19,7 @@ use futures_util::future::{AbortHandle, abortable, poll_fn};
 
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::LastTime;
 use crate::pipeline::Fused;
 use crate::runtime::Runtime;
 use crate::turn::Turn;
@@ -104,6 +105,7 @@ pub(crate) struct Buffer<S, K, T, R> {
     step: Step,
     /// The steps up to this one. They are listed at the start, because the source moves to a task.
     steps: Steps,
+    last_time: LastTime<K>,
 }
 
 enum State<S, K, T, R> {
@@ -139,6 +141,7 @@ where
         source.list(&mut steps);
         steps.add_buffer(step, shared.clone());
         Self {
+            last_time: source.last_time(),
             state: State::Idle(Some(source)),
             shared,
             step,
@@ -185,6 +188,10 @@ where
 
     fn list(&self, steps: &mut Steps) {
         steps.add_all(&self.steps);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.last_time.clone()
     }
 }
 

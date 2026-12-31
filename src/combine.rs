@@ -5,8 +5,10 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use futures_util::stream::{Select, select};
 
+use crate::chunks::keep_later;
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
+use crate::last_time::{EarlyEnd, LastTime};
 use crate::pipeline::{Fused, Pipeline, Records};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
@@ -159,31 +161,40 @@ where
     }
 }
 
-pub(crate) struct WithLatestFrom<S, R, B> {
+pub(crate) struct WithLatestFrom<S, R, K, B> {
     main: Fused<S>,
     other: Pipeline<R>,
     latest: Option<B>,
     other_open: bool,
+    /// The latest time that the main input had without a value of the other one.
+    last: Option<K>,
+    early_end: EarlyEnd<K>,
     turn: Turn,
     step: Step,
 }
 
-impl<S, R, B> WithLatestFrom<S, R, B> {
+impl<S, R, K, B> WithLatestFrom<S, R, K, B>
+where
+    S: Source<Key = K>,
+    K: Key,
+{
     pub(crate) fn new(main: Fused<S>, other: Pipeline<R>, step: Step) -> Self {
         Self {
+            early_end: EarlyEnd::new(main.last_time()),
             main,
             other,
             latest: None,
             other_open: true,
+            last: None,
             turn: Turn::default(),
             step,
         }
     }
 }
 
-impl<S: Unpin, R: Unpin, B> Unpin for WithLatestFrom<S, R, B> {}
+impl<S: Unpin, R: Unpin, K, B> Unpin for WithLatestFrom<S, R, K, B> {}
 
-impl<S, R, K, K2, A, B> Stream for WithLatestFrom<S, R, B>
+impl<S, R, K, K2, A, B> Stream for WithLatestFrom<S, R, K, B>
 where
     S: Source<Key = K, Record = A>,
     R: Source<Key = K2, Record = B>,
@@ -212,6 +223,7 @@ where
                 }
             }
             if this.latest.is_none() && !this.other_open {
+                this.early_end.end_at(this.last.take());
                 return Poll::Ready(None);
             }
             match this.main.poll_next_unpin(cx) {
@@ -220,8 +232,12 @@ where
                         let pair = (value, latest.clone());
                         return Poll::Ready(Some(Ok(Event::Record(key, pair))));
                     }
+                    keep_later(&mut this.last, key);
                 }
                 Poll::Ready(Some(Ok(Event::CompleteTo(key)))) => {
+                    if this.latest.is_none() {
+                        keep_later(&mut this.last, key.clone());
+                    }
                     return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
                 }
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
@@ -234,7 +250,7 @@ where
     }
 }
 
-impl<S, R, K, K2, A, B> Source for WithLatestFrom<S, R, B>
+impl<S, R, K, K2, A, B> Source for WithLatestFrom<S, R, K, B>
 where
     S: Source<Key = K, Record = A>,
     R: Source<Key = K2, Record = B>,
@@ -248,6 +264,10 @@ where
         self.main.list(steps);
         self.other.list(steps);
         steps.add(self.step);
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.early_end.last_time()
     }
 }
 

@@ -11,7 +11,9 @@ use potok::{Error, ErrorKind, Source, Window};
 use proptest::prelude::*;
 use support::TestRuntime;
 use support::clock::Coarse;
-use support::items::{Item, Record, delays, input, read_with_keys, start};
+use support::items::{
+    Item, Record, delays, input, last_time, left_out, read_with_keys, start, without,
+};
 
 /// A result: its key, its group and the value.
 type Out<T> = (u8, (u8, T));
@@ -78,9 +80,10 @@ fn last_of_states(states: Vec<Item<Out<Vec<Record>>>>, size: usize) -> Vec<Item<
     states.into_iter().filter_map(last).collect()
 }
 
-/// Goes through all groups for every item.
+/// Goes through all groups for every item. The input came to its `last` time.
 fn expected_chunks(
     items: &[Item],
+    last: u8,
     groups: &[u8],
     size: usize,
     idle: Option<u8>,
@@ -95,7 +98,10 @@ fn expected_chunks(
     let mut waiting = None;
     let mut latest = 0;
     let mut result = Vec::new();
-    for item in items {
+    // The end of the input is like a signal that nobody sees.
+    let end = Item::Complete(last);
+    for (position, item) in items.iter().chain([&end]).enumerate() {
+        let is_end = position == items.len();
         let time = match item {
             Item::Record(record) => record.0,
             Item::Complete(time) => *time,
@@ -136,6 +142,7 @@ fn expected_chunks(
                 }
                 latest = time;
             }
+            _ if is_end => {}
             _ => {
                 waiting = waiting.max(Some(time));
                 if active.iter().all(|group| group.chunk.is_empty()) {
@@ -230,6 +237,7 @@ fn windows_of_group(records: &[Record], shape: Shape, idle: Option<u8>) -> Vec<(
 
 fn expected_windows(
     items: &[Item],
+    last: u8,
     groups: &[u8],
     shape: Shape,
     idle: Option<u8>,
@@ -244,6 +252,10 @@ fn expected_windows(
         }
     }
     windows.sort_by_key(|(end, first, ..)| (*end, *first));
+    for (end, .., window) in &mut windows {
+        window.is_complete = *end <= last;
+    }
+    windows.retain(|(.., window)| window.is_complete || !window.value.is_empty());
     let mut windows = windows.into_iter().peekable();
     let mut result = Vec::new();
     for item in items {
@@ -260,11 +272,7 @@ fn expected_windows(
         }
         result.extend(passes_on);
     }
-    for (end, _, group, window) in windows.filter(|window| !window.3.value.is_empty()) {
-        let window = Window {
-            is_complete: false,
-            ..window
-        };
+    for (end, _, group, window) in windows {
         result.push(Item::Record((end, (group, window))));
     }
     result
@@ -341,14 +349,17 @@ proptest! {
         input in input('a'),
         delays in delays(),
         groups in groups(),
+        left_out in left_out(),
         idle in idle(),
         size in 1_usize..5,
         seed: u64,
     ) {
         let rt = TestRuntime::new(seed);
-        let source = start(&rt, &input, &delays).group_by(|r| groups[r.2], 4);
+        let source = start(&rt, &input, &delays).filter(|r| !left_out[r.2]);
+        let source = source.group_by(|r| groups[r.2], 4);
         let chunks = with_idle!(source, idle).chunks(size);
-        let expected = expected_chunks(&input, &groups, size, idle);
+        let seen = without(&input, &left_out);
+        let expected = expected_chunks(&seen, last_time(&input), &groups, size, idle);
         prop_assert_eq!(read_with_keys(&rt, chunks), expected);
     }
 
@@ -357,14 +368,17 @@ proptest! {
         input in input('a'),
         delays in delays(),
         groups in groups(),
+        left_out in left_out(),
         idle in idle(),
         shape in shapes(),
         seed: u64,
     ) {
         let rt = TestRuntime::new(seed);
-        let source = start(&rt, &input, &delays).group_by(|r| groups[r.2], 4);
+        let source = start(&rt, &input, &delays).filter(|r| !left_out[r.2]);
+        let source = source.group_by(|r| groups[r.2], 4);
         let windows = windows!(with_idle!(source, idle), shape);
-        let expected = expected_windows(&input, &groups, shape, idle);
+        let seen = without(&input, &left_out);
+        let expected = expected_windows(&seen, last_time(&input), &groups, shape, idle);
         prop_assert_eq!(read_with_keys(&rt, windows), expected);
     }
 
@@ -373,12 +387,14 @@ proptest! {
     fn the_result_has_its_keys_in_order(
         input in input('a'),
         groups in groups(),
+        left_out in left_out(),
         idle in idle(),
         size in 1_usize..5,
         shape in shapes(),
     ) {
         let rt = TestRuntime::new(0);
-        let source = || with_idle!(start(&rt, &input, &[0]).group_by(|r| groups[r.2], 4), idle);
+        let records = || start(&rt, &input, &[0]).filter(|r| !left_out[r.2]);
+        let source = || with_idle!(records().group_by(|r| groups[r.2], 4), idle);
         let running = source().accumulate((), |_, _| ()).map(|_| ()).into_events().boxed();
         let chunks = source().chunks(size).map(|_| ()).into_events().boxed();
         let windows = windows!(source(), shape).map(|_| ()).into_events().boxed();

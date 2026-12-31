@@ -12,6 +12,7 @@ use crate::chunks::{keep_later, push_last};
 use crate::combine::Latest;
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
+use crate::last_time::LastTime;
 use crate::pipeline::Fused;
 use crate::select::{after, from_the_first_other, not_among_the_last};
 use crate::turn::Turn;
@@ -784,15 +785,16 @@ impl<K: Key> Program<K> {
     fn run<U: Send + 'static>(&mut self, output: usize) -> Result<Option<U>, Error> {
         for node in &mut self.nodes {
             if let Err(cause) = (node.run)(&mut self.slots) {
-                let key = &self.slots.key();
                 match &mut node.on_error {
                     Some(handle) => {
-                        let error = Error::caused_by(node.step, cause).at_key(key);
+                        let error = Error::caused_by(node.step, cause).at_key(self.slots.key());
                         handle(error, &mut self.slots)
                             // An error that `handle` made itself has no key yet.
-                            .map_err(|error| error.at_key(key))?;
+                            .map_err(|error| error.at_key(self.slots.key()))?;
                     }
-                    None => return Err(Error::step_failed(node.step, cause).at_key(key)),
+                    None => {
+                        return Err(Error::step_failed(node.step, cause).at_key(self.slots.key()));
+                    }
                 }
             }
         }
@@ -846,8 +848,8 @@ struct Slot<T> {
 }
 
 impl<K: Key> Slots<K> {
-    fn key(&self) -> K {
-        self.key.clone().expect("a record set the key")
+    fn key(&self) -> &K {
+        self.key.as_ref().expect("a record set the key")
     }
 
     fn add<T: Send + 'static>(&mut self) -> usize {
@@ -1001,7 +1003,7 @@ where
             }
             match this.program.run::<U>(this.output) {
                 Ok(Some(value)) => {
-                    let key = this.program.slots.key();
+                    let key = this.program.slots.key().clone();
                     return Poll::Ready(Some(Ok(Event::Record(key, value))));
                 }
                 Ok(None) => ready!(this.turn.poll_go_on(cx)),
@@ -1026,5 +1028,9 @@ where
         for node in &self.program.nodes {
             steps.add(node.step);
         }
+    }
+
+    fn last_time(&self) -> LastTime<K> {
+        self.source.last_time()
     }
 }

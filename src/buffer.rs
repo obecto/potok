@@ -333,28 +333,26 @@ async fn collect<S, K, T, R>(
             Some(Err(_)) | None => None,
         };
         let message = message(&source, item);
-        let room = poll_fn(|cx| writer.poll_room(cx));
         let Some(key) = key else {
             // Nothing comes behind the end or an error, so it waits for as long as it has to.
-            if room.await {
+            if poll_fn(|cx| writer.poll_room(cx)).await {
                 writer.send(message, None);
             }
             return;
         };
-        // This is polled only while there is no room.
-        let time = pin!(async {
-            if !max_wait.is_zero() {
-                shared.runtime.sleep(max_wait).await;
+        let room = if max_wait.is_zero() {
+            // The first look decides, so nothing waits here.
+            writer.room()
+        } else {
+            let room = poll_fn(|cx| writer.poll_room(cx));
+            // This is polled only while there is no room.
+            let time = pin!(async { shared.runtime.sleep(max_wait).await });
+            match select(room, time).await {
+                Either::Left((reader_is_there, _)) => Some(reader_is_there),
+                // The reader can have made room after the last look and before the time was up.
+                Either::Right(_) => writer.room(),
             }
-        });
-        let mut room = match select(room, time).await {
-            Either::Left((reader_is_there, _)) => Some(reader_is_there),
-            Either::Right(_) => None,
         };
-        if room.is_none() && !max_wait.is_zero() {
-            // The reader can have made room after the last look at it and before the time was up.
-            room = writer.room();
-        }
         match room {
             Some(true) => {
                 if writer.send(message, None) {
@@ -544,12 +542,13 @@ impl<K: Key, T, R> Reader<K, T, R> {
         let Some(writer) = writer else {
             return Poll::Ready(Some(message));
         };
-        writer.wake();
         if self.is_live {
             self.has_made_room = true;
+            writer.wake();
             return Poll::Ready(Some(message));
         }
         self.next = Some(message);
+        writer.wake();
         give_way(cx)
     }
 }

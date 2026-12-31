@@ -9,11 +9,20 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
-use futures::task::noop_waker_ref;
+use futures::task::{ArcWake, noop_waker_ref, waker};
 use potok::ErrorKind;
 use potok::prelude::*;
 use proptest::prelude::*;
 use support::{OneTask, TestRuntime, delayed};
+
+/// Wakes nobody and panics instead.
+struct Broken;
+
+impl ArcWake for Broken {
+    fn wake_by_ref(_: &Arc<Self>) {
+        panic!("a mistake in a runtime");
+    }
+}
 
 /// An endless source that counts how many records were taken from it.
 fn counted() -> (
@@ -206,6 +215,22 @@ fn the_steps_before_a_buffer_go_on_while_the_reader_is_busy() {
         }
     });
     assert_eq!(rt.elapsed(), Duration::from_secs(4));
+}
+
+#[test]
+fn a_waker_that_panics_loses_no_record() {
+    let task = OneTask::new();
+    let mut numbers = stream::iter([1, 2]).pipeline().buffer_on(1, task.clone());
+    assert!(numbers.try_next().now_or_never().is_none());
+    task.poll(noop_waker_ref());
+    task.poll(&waker(Arc::new(Broken)));
+    let read = || numbers.try_next().now_or_never();
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    assert!(read.is_err(), "it has woken the task");
+    // From here on the task has a waker that works.
+    task.poll(noop_waker_ref());
+    let first = numbers.try_next().now_or_never();
+    assert_eq!(first.unwrap().unwrap(), Some(1));
 }
 
 proptest! {

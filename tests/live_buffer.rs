@@ -305,6 +305,22 @@ fn without_patience_the_first_record_without_room_is_an_error() {
     assert_eq!(rt.elapsed(), Duration::ZERO);
 }
 
+/// The reader makes room while a watched buffer would look at the clock. That is too late.
+#[test]
+fn without_patience_one_look_for_room_decides() {
+    let task = OneTask::new();
+    let numbers = stream::iter([1, 2]).keyed(|x: &i32| *x);
+    let mut numbers = numbers.live_buffer_on(1, Duration::ZERO, task.clone());
+    let watch = numbers.watch();
+    let has_looked = task.poll_with(noop_waker_ref(), move || {
+        let first = numbers.try_next().now_or_never();
+        assert_eq!(first.unwrap().unwrap(), Some(1));
+    });
+    let expected = (ErrorKind::WaitedTooLong, Some("2".to_owned()));
+    assert_eq!(error_of(&watch), Some(expected));
+    assert!(!has_looked, "no clock is needed");
+}
+
 #[test]
 #[should_panic(expected = "room for at least one record")]
 fn a_live_buffer_without_room_is_refused() {
@@ -605,8 +621,8 @@ enum Action {
     Read,
     /// The task goes on.
     Poll,
-    /// The task goes on. After it has looked for room and before it looks at the clock, there are so
-    /// many reads, and then time passes.
+    /// The task goes on. After it has looked for room and before it first looks at the clock, there are
+    /// so many reads, and then time passes.
     PollWith(usize, u64),
 }
 
@@ -619,39 +635,45 @@ fn action() -> impl Strategy<Value = Action> {
     ]
 }
 
-fn check_reads_at_any_moment(capacity: usize, max_wait: u64, actions: &[Action]) {
+fn check_reads_at_any_moment(capacity: usize, max_wait: u64, is_watched: bool, actions: &[Action]) {
     let task = OneTask::new();
     let (source, taken) = counted();
     let numbers = source.keyed(|x| *x);
     let numbers = numbers.live_buffer_on(capacity, Duration::from_millis(max_wait), task.clone());
     let numbers = numbers.boxed();
-    let watch = numbers.watch();
+    let watch = is_watched.then(|| numbers.watch());
     let reads = Arc::new(Mutex::new(Reads {
         numbers,
         given: 0,
         error: None,
     }));
     for action in actions {
-        let had_failed = error_of(&watch).is_some();
+        let had_ended = task.has_ended();
         match *action {
             Action::Wait(time) => task.advance(Duration::from_millis(time)),
             Action::Read => reads.lock().unwrap().read(),
             Action::Poll => task.poll(noop_waker_ref()),
             Action::PollWith(count, time) => {
                 let (clock, reads) = (task.clone(), reads.clone());
-                task.poll_with(noop_waker_ref(), move || {
+                let has_looked = task.poll_with(noop_waker_ref(), move || {
                     (0..count).for_each(|_| reads.lock().unwrap().read());
                     clock.advance(Duration::from_millis(time));
                 });
+                assert!(max_wait > 0 || !has_looked, "one look for room decides");
             }
         }
-        let given = reads.lock().unwrap().given;
+        let reads = reads.lock().unwrap();
+        let given = reads.given;
         let ahead = taken.load(Ordering::SeqCst) - given as usize;
         assert!(ahead <= capacity + 1, "{ahead} records are held");
-        let failed = error_of(&watch);
-        if let Some((_, key)) = failed.filter(|_| !had_failed) {
+        if task.has_ended() && !had_ended {
+            let watch = watch.clone().unwrap_or_else(|| reads.numbers.watch());
             assert_eq!(state(&watch).filled, capacity, "there was room");
-            assert_eq!(key, Some((given + capacity as u64 + 1).to_string()));
+            let key = (given + capacity as u64 + 1).to_string();
+            assert_eq!(
+                error_of(&watch),
+                Some((ErrorKind::WaitedTooLong, Some(key)))
+            );
         }
     }
     let reads = reads.lock().unwrap();
@@ -666,9 +688,10 @@ proptest! {
     #[test]
     fn it_keeps_its_limits_whenever_it_is_read(
         capacity in 1_usize..4,
-        max_wait in 1_u64..10,
+        max_wait in prop_oneof![1 => Just(0), 4 => 1_u64..10],
+        is_watched: bool,
         actions in prop::collection::vec(action(), 0..60),
     ) {
-        check_reads_at_any_moment(capacity, max_wait, &actions);
+        check_reads_at_any_moment(capacity, max_wait, is_watched, &actions);
     }
 }

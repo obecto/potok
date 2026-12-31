@@ -198,7 +198,7 @@ pub struct OneTask {
     task: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     clock: Arc<Mutex<Instant>>,
     reading: Arc<Mutex<Option<Reading>>>,
-    before_timer: Arc<Mutex<Option<Other>>>,
+    before_look: Arc<Mutex<Option<Other>>>,
 }
 
 type Reading = Box<dyn FnOnce() -> Instant + Send>;
@@ -210,7 +210,7 @@ impl OneTask {
             task: Arc::default(),
             clock: Arc::new(Mutex::new(Instant::now())),
             reading: Arc::default(),
-            before_timer: Arc::default(),
+            before_look: Arc::default(),
         }
     }
 
@@ -224,12 +224,16 @@ impl OneTask {
         *self.reading.lock().unwrap() = Some(Box::new(reading));
     }
 
-    /// Polls the task and runs `other` just before a timer in it looks at the clock. It stands for what
-    /// other threads do at that moment. Without a timer it does not run.
-    pub fn poll_with(&self, waker: &Waker, other: impl FnOnce() + Send + 'static) {
-        *self.before_timer.lock().unwrap() = Some(Box::new(other));
+    /// Polls the task and runs `other` just before the task or a timer in it first looks at the clock.
+    /// It stands for what other threads do at that moment. Returns whether there was such a look.
+    pub fn poll_with(&self, waker: &Waker, other: impl FnOnce() + Send + 'static) -> bool {
+        *self.before_look.lock().unwrap() = Some(Box::new(other));
         self.poll(waker);
-        self.before_timer.lock().unwrap().take();
+        self.before_look.lock().unwrap().take().is_none()
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.task.lock().unwrap().is_none()
     }
 
     /// Polls the task, if it has not completed.
@@ -263,12 +267,9 @@ impl Runtime for OneTask {
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         let clock = self.clock.clone();
         let until = *clock.lock().unwrap() + duration;
-        let before_timer = self.before_timer.clone();
+        let before_look = self.before_look.clone();
         Box::pin(std::future::poll_fn(move |_| {
-            let other = before_timer.lock().unwrap().take();
-            if let Some(other) = other {
-                other();
-            }
+            run(&before_look);
             match *clock.lock().unwrap() >= until {
                 true => Poll::Ready(()),
                 false => Poll::Pending,
@@ -277,11 +278,19 @@ impl Runtime for OneTask {
     }
 
     fn now(&self) -> Instant {
+        run(&self.before_look);
         let reading = self.reading.lock().unwrap().take();
         match reading {
             Some(reading) => reading(),
             None => *self.clock.lock().unwrap(),
         }
+    }
+}
+
+fn run(other: &Mutex<Option<Other>>) {
+    let other = other.lock().unwrap().take();
+    if let Some(other) = other {
+        other();
     }
 }
 

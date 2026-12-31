@@ -42,7 +42,8 @@ pub enum ErrorKind {
     /// A step has to hold more records than its capacity. Waiting would never free any room.
     CapacityReached,
     /// The type of the key has no room for the [`window`](crate::Pipeline::window) or
-    /// [`session`](crate::Pipeline::session) of a record, or is too coarse for its length.
+    /// [`session`](crate::Pipeline::session) of a record, or is too coarse for its length or for the
+    /// distance of [`idle`](crate::Groups::idle).
     TimeOutOfRange,
     /// A task that potok started stopped before its input ended: a function in it panicked, or
     /// the runtime was shut down.

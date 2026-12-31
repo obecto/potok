@@ -78,6 +78,19 @@ fn every_operator_is_listed_after_its_inputs() {
         ]
     );
 
+    let groups = stream::iter([1_u64])
+        .keyed(|x| *x)
+        .group_by(|x| *x, 9)
+        .idle(5)
+        .window(10)
+        .records(3);
+    assert_eq!(
+        operators(&groups),
+        ["pipeline", "keyed", "group_by", "window"]
+    );
+    let groups = one().group_by(|x| *x, 9).accumulate(0, |sum, x| *sum += x);
+    assert_eq!(operators(&groups), ["pipeline", "group_by", "accumulate"]);
+
     let filtered = || one().filter(|_| true);
     let both = ["pipeline", "filter", "pipeline"];
     assert_eq!(

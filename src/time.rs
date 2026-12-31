@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime};
 
+use crate::error::ErrorKind;
 use crate::event::Key;
 
 /// A key that can be moved by a distance and knows where a period starts.
@@ -63,6 +64,16 @@ pub trait Time: Key + Ord {
     ///
     /// potok never calls it with a step of zero.
     fn period_start(&self, step: &Self::Distance) -> Option<Self>;
+}
+
+/// The time that is later by this distance, which is not zero.
+///
+/// It is an error if the type cannot represent it exactly. This does not rely on the type: a time
+/// that does not move would otherwise give windows without an end.
+pub(crate) fn exactly_later<K: Time>(time: &K, distance: &K::Distance) -> Result<K, ErrorKind> {
+    time.later(distance)
+        .filter(|later| later > time && later.earlier(distance).as_ref() == Some(time))
+        .ok_or(ErrorKind::TimeOutOfRange)
 }
 
 impl Time for SystemTime {

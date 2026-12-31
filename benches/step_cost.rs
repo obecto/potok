@@ -329,6 +329,27 @@ fn functions_and_lists() -> Vec<Variant> {
             let records = stream::iter((0..count).map(black_box)).pipeline();
             sum(records.graph(|r| r.sliding(16).map(xor)))
         }),
+        variant("`accumulate`", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            sum(records.accumulate(0, |sum, x| *sum ^= x))
+        }),
+        variant("`group_by` 100 groups, `accumulate`", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            let groups = records.group_by(|x| x % 100, 100);
+            sum(groups.accumulate(0, |sum, x| *sum ^= x).map(|g| g.1))
+        }),
+        variant("the same with `idle`", |count| {
+            let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
+            let groups = records.group_by(|x| x % 100, 100).idle(1000);
+            sum(groups.accumulate(0, |sum, x| *sum ^= x).map(|g| g.1))
+        }),
+        variant("`group_by` 100 groups, `window` of 16 records", |count| {
+            let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
+            let windows = records.group_by(|x| x % 100, 100).window(1600);
+            sum(windows
+                .accumulate(0, |sum, x| *sum ^= x)
+                .map(|(_, w)| w.value))
+        }),
         // Half of the records come from each input, so there is one result for two records.
         variant("`a.join_as_of(b)`", |count| {
             let [b, a] = inputs(count);

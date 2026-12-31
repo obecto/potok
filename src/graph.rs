@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 
 use futures_core::Stream;
 
-use crate::chunks::{keep_later, last_records};
+use crate::chunks::{keep_later, push_last};
 use crate::combine::Latest;
 use crate::error::{BoxError, Error, Step};
 use crate::event::{Event, EventResult, Key};
@@ -244,9 +244,9 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     #[track_caller]
     pub fn sliding(self, size: usize) -> Handle<'g, Vec<T>> {
         assert!(size > 0, "`sliding` needs at least one record");
-        let mut last = last_records(size);
+        let mut last = Vec::new();
         self.step(Step::here("sliding"), move |value| {
-            Ok(value.and_then(&mut last))
+            Ok(value.and_then(|value| push_last(&mut last, size, value)))
         })
     }
 

@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 17 · 30 December 2026**
+**Draft 18 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -197,8 +197,9 @@ let totals = payments
   then an empty list, or the start value of `accumulate`. These windows begin after the first record and come one
   by one, each when its time is complete. A period that is not over when the input ends gives no empty window. A
   gap of any length therefore takes no memory, but a wrong time far ahead gives a window for every period up to
-  it. With `group_by`, each group gets its own, until it ends. To repeat the last known value instead, keep it in
-  an `accumulate` after the window.
+  it. With `group_by`, each group gets its own, until it ends. With `idle(d)`, the last empty one ends at most `d`
+  after the last record of the group. To repeat the last known value instead, keep it in an `accumulate` after the
+  window.
 - **A session ends `gap` after its last record.** A record that comes exactly then starts a new one.
 - **A chunk has the key of its last record.** A `CompleteTo` that comes while a chunk is filling waits for the
   next record, because the chunk may not come after its time was declared complete. Once a later record is in the
@@ -208,15 +209,15 @@ let totals = payments
 `group_by` works with `accumulate`, `changes`, `chunks`, `sliding`, `window` and `session`. The result is the
 group together with the value, and the grouping ends after that one step. More than `n` active groups are an
 error. With `idle(d)`, a group ends when it has had no record for `d` in the time of the data, and starts anew
-if it comes back. When several groups have a result for the same time, they come out in the order in which the
-groups first appeared.
+if it comes back. When several groups have a result for the same time, they come out in the order in which they
+started. A group that ended and comes back starts again.
 
 What a group still holds must not go back in time compared with the other groups:
 
 - **A chunk of a group that ends by `idle`** has the time of that end as its key, which is `d` after the last
   record of the group.
-- **Chunks that are still filling when the input ends** have the key of the last record of all groups. A
-  `CompleteTo` waits for the next record of any group.
+- **Chunks that are still filling when the input ends** have the key of the last record of all groups, or of the
+  last result if that is later. A `CompleteTo` waits for the next record of any group.
 - **A window or a session always comes at its own end.** A group that is idle ends after its last one. Without
   `with_empty`, it does so even if the program sets no `idle`.
 
@@ -354,8 +355,8 @@ that does not fit in the type is an error and never wraps around. If potok only 
 later than every other time instead. `sort_by_time` then holds the record until the end. A distance can also be
 finer than the type can hold, for example one nanosecond where the clock counts in steps of 100. Where a new time
 is calculated from it, such as the end of a window, that is an error. `sort_by_time`, `sort_events` and
-`join_within` only compare existing times, so they may cut such a distance. The order, the late records and the
-pairs stay the same. A sorted record can only come out a little earlier.
+`join_within` only compare existing times, so they may cut such a distance. The record order, the late records
+and the pairs stay the same. A sorted record can only come out a little earlier.
 
 Any type can be a key if it can be ordered, cloned and printed, and is `Send`, `Sync` and `'static`. An error
 carries the key of the record that failed, and errors must be able to move between threads and be shared.
@@ -377,9 +378,10 @@ A window can close, and a merge can go on, only when no earlier record can come.
 - **The next record.** A record with key `t` shows that everything before `t` has arrived. More records
   with key `t` may still follow.
 - **`CompleteTo(t)`.** A signal that no more records with a key up to and including `t` will come. It
-  travels in the stream together with the records, so it cannot overtake them. Operators pass it on.
-  An input sends it through `from_events`, and `into_events` lets a program read it. In a `merge`, a signal
-  takes its place by time like a record, so it does not depend on which input is faster either.
+  travels in the stream together with the records, so it cannot overtake them. Operators pass it on. If several
+  have to wait for the next record, as with `chunks`, only the one with the latest time goes on, because it
+  covers the others. An input sends it through `from_events`, and `into_events` lets a program read it. In a
+  `merge`, a signal takes its place by time like a record, so it does not depend on which input is faster either.
 - **The end of the input.**
 
 A quiet input holds back the operators that depend on it. An input that can be quiet for long should

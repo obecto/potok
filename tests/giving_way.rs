@@ -362,3 +362,46 @@ fn giving_way_loses_nothing() {
         assert!(seen.into_iter().eq(0..20_000));
     });
 }
+
+#[test]
+fn groups_without_a_result() {
+    within_limit(|| {
+        let (source, taken) = endless(|x| x);
+        let groups = source.pipeline().group_by(|x| x % 2, 2);
+        gives_way("groups of chunks", groups.chunks(usize::MAX), &taken);
+
+        // Each record starts a group and ends the one before it.
+        let (source, taken) = endless(|x| x);
+        let groups = source.keyed(|x| *x).group_by(|x| *x, 2).idle(1);
+        gives_way("groups that end", groups.sliding(2), &taken);
+
+        let (source, taken) = endless(|x| match x {
+            0 => Event::Record(0, 0),
+            _ => Event::CompleteTo(7),
+        });
+        let groups = potok::from_events(source).group_by(|x| *x, 1).chunks(2);
+        gives_way("groups, signals", groups, &taken);
+    });
+}
+
+/// One record ends all groups before it, and none of them has a result.
+#[test]
+fn many_groups_that_end_at_once() {
+    const COUNT: usize = 10_000;
+    within_limit(|| {
+        let times = (0..=COUNT).map(|x| if x < COUNT { 0_u64 } else { 9 });
+        let source = stream::iter(times.enumerate()).keyed(|x| x.1);
+        let groups = source.group_by(|x| x.0, COUNT).idle(5).sliding(2);
+        let mut groups = pin!(groups);
+        let mut turns = 0;
+        while groups
+            .as_mut()
+            .poll_next(&mut Context::from_waker(noop_waker_ref()))
+            .is_pending()
+        {
+            turns += 1;
+        }
+        // Each group takes two rounds: one for its record and one for its end.
+        assert!(turns > 2 * COUNT / TOO_MANY, "{turns} turns");
+    });
+}

@@ -97,11 +97,25 @@ pub fn read<T>(
     pipeline: Pipeline<impl potok::Source<Key = u8, Record = T>>,
     time_of: impl Fn(&T) -> u8,
 ) -> Vec<Item<T>> {
-    let item = |event: EventResult<u8, T>| match event {
-        Ok(Event::Record(time, record)) => {
+    let item = |item| match item {
+        Item::Record((time, record)) => {
             assert_eq!(time, time_of(&record), "a record keeps its key");
             Item::Record(record)
         }
+        Item::Complete(time) => Item::Complete(time),
+        Item::Failed(name, time) => Item::Failed(name, time),
+    };
+    let items = read_with_keys(runtime, pipeline);
+    items.into_iter().map(item).collect()
+}
+
+/// Reads everything, each record with its key.
+pub fn read_with_keys<T>(
+    runtime: &TestRuntime,
+    pipeline: Pipeline<impl potok::Source<Key = u8, Record = T>>,
+) -> Vec<Item<(u8, T)>> {
+    let item = |event: EventResult<u8, T>| match event {
+        Ok(Event::Record(time, record)) => Item::Record((time, record)),
         Ok(Event::CompleteTo(time)) => Item::Complete(time),
         Err(error) => {
             let name = error.input().unwrap().chars().next().unwrap();

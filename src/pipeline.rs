@@ -6,7 +6,7 @@ use futures_core::Stream;
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::buffer::Buffer;
-use crate::chunks::{Chunks, last_records};
+use crate::chunks::{Chunks, push_last};
 use crate::combine::{CombineLatest, Union, WithLatestFrom};
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
@@ -317,8 +317,10 @@ where
         T: Clone,
     {
         assert!(size > 0, "`sliding` needs at least one record");
-        let mut last = last_records(size);
-        self.each(Step::here("sliding"), move |_, value| Ok(last(value)))
+        let mut last = Vec::new();
+        self.each(Step::here("sliding"), move |_, value| {
+            Ok(push_last(&mut last, size, value))
+        })
     }
 
     /// Turns records that hold several items into separate records with the same key.
@@ -1115,7 +1117,7 @@ where
         let Some(source) = &mut self.0 else {
             return Poll::Ready(None);
         };
-        // Without `ready!`, because taking the item out here often costs extra copies of it.
+        // Unwrapping and rebuilding `Poll` here can make the compiler copy large records.
         let item = source.poll_next_unpin(cx);
         if matches!(item, Poll::Ready(None | Some(Err(_)))) {
             self.0 = None;

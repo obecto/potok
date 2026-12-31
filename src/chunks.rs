@@ -50,16 +50,14 @@ pub(crate) fn keep_later<K: Key>(signal: &mut Option<K>, key: K) {
     }
 }
 
-/// The last `size` records, once there are so many.
-pub(crate) fn last_records<T: Clone>(size: usize) -> impl FnMut(T) -> Option<Vec<T>> {
-    let mut last = Vec::new();
-    move |value| {
-        if last.len() == size {
-            last.remove(0);
-        }
-        last.push(value);
-        (last.len() == size).then(|| last.clone())
+/// Puts a record into the last `size` ones and gives a copy of them, once there are so many.
+#[inline]
+pub(crate) fn push_last<T: Clone>(last: &mut Vec<T>, size: usize, value: T) -> Option<Vec<T>> {
+    if last.len() == size {
+        last.remove(0);
     }
+    last.push(value);
+    (last.len() == size).then(|| last.clone())
 }
 
 impl<S: Unpin, K, T> Unpin for Chunks<S, K, T> {}

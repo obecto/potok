@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::error::Error;
 use std::time::{Duration, SystemTime};
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -792,14 +793,20 @@ fn a_window_over_one_that_was_cut_short_can_be_complete_after_a_merge() {
     assert_eq!(read_events(graph), expected);
 }
 
-/// The ends of the complete windows before the error.
+/// The ends of the windows before the error. They are complete, and the error is the one of the input.
 fn ends_before_an_error(
     windows: Pipeline<impl Source<Key = u64, Record = Window<u64, Vec<u64>>>>,
 ) -> Vec<u64> {
     let mut items: Vec<_> = TestRuntime::new(0).run(windows.collect());
-    assert!(items.pop().is_some_and(|last| last.is_err()));
-    let windows = items.into_iter().map(Result::unwrap);
-    windows.filter(|w| w.is_complete).map(|w| w.end).collect()
+    let error = items.pop().unwrap().unwrap_err();
+    assert_eq!(error.step().operator, "try_from_events");
+    assert_eq!(error.source().unwrap().to_string(), "broken");
+    let end = |window: Result<Window<_, _>, _>| {
+        let window = window.unwrap();
+        assert!(window.is_complete, "{window:?}");
+        window.end
+    };
+    items.into_iter().map(end).collect()
 }
 
 /// The graph knows of the time 15, which the `filter` hides from the chain until the next record.

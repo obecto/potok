@@ -707,9 +707,13 @@ fn merge(left: &Model, right: &Model) -> Model {
     }
 }
 
-/// The windows of this length, also those without records, as `(end, count, is_complete)`, and
-/// whether an error follows.
-type Windows = (Vec<(u64, u32, bool)>, bool);
+/// The windows of this length, also those without records, as `(end, count, is_complete)`, and the
+/// end.
+type Windows = (Vec<(u64, u32, bool)>, Ending);
+
+/// An error has the key of the record that failed, if there is one. Two errors without a key are not
+/// told apart.
+type Ending = Result<(), Option<String>>;
 
 fn expected(model: &Model, length: u64) -> Windows {
     let mut all = vec![];
@@ -730,31 +734,31 @@ fn expected(model: &Model, length: u64) -> Windows {
             open.get_or_insert((key - key % length + length, 0)).1 += 1;
         }
     }
-    let End::Of(end) = model.end else {
-        return (all, true);
+    let end = match model.end {
+        End::Of(end) => end,
+        End::Failed(key, _) => return (all, Err(key.map(|key| key.to_string()))),
     };
     if let Some(time) = end {
         close(&mut open, time, time);
     }
     let open = open.filter(|(_, count)| *count > 0);
     all.extend(open.map(|(end, count)| (end, count, false)));
-    (all, false)
+    (all, Ok(()))
 }
 
 fn collect<T>(
     runtime: &TestRuntime,
     mut stream: Pipeline<impl Source<Record = T>>,
-) -> (Vec<T>, bool) {
+) -> (Vec<T>, Ending) {
     let mut all = vec![];
-    let has_failed = runtime.run(async {
-        loop {
-            match stream.try_next().await {
-                Ok(Some(record)) => all.push(record),
-                end => return end.is_err(),
-            }
+    let end = runtime.run(async {
+        while let Some(record) = stream.try_next().await? {
+            all.push(record);
         }
+        Ok(())
     });
-    (all, has_failed)
+    let key = |error: potok::Error| error.key().map(str::to_owned);
+    (all, end.map_err(key))
 }
 
 fn inputs() -> impl Strategy<Value = Input> {
@@ -810,6 +814,34 @@ fn ops() -> impl Strategy<Value = Op> {
         4 => concat,
         3 => merge.prop_map(|(input, cut, is_left)| Op::Merge { input, cut, is_left }),
     ]
+}
+
+/// One step, or several in a row that seldom meet by chance: a window that ends by a signal from a
+/// buffer, and a step that fails with it while another stream goes on.
+fn some_ops() -> impl Strategy<Value = Vec<Op>> {
+    let failure = (
+        1..5_usize,
+        5..30_u64,
+        0..15_u64,
+        inputs(),
+        5..20_u64,
+        any::<bool>(),
+    );
+    let failure = failure.prop_map(|(size, length, time, input, cut, is_left)| {
+        let (groups, step) = (1, length);
+        let windows = Op::Windows {
+            groups,
+            length,
+            step,
+        };
+        let merge = Op::Merge {
+            input,
+            cut: Some(cut),
+            is_left,
+        };
+        vec![Op::Buffer(size), windows, Op::FailAt(time), merge]
+    });
+    prop_oneof![4 => ops().prop_map(|op| vec![op]), 1 => failure]
 }
 
 /// The chain, merged with a record at 0, then a `filter` that leaves out what is not below the limit.
@@ -878,13 +910,13 @@ proptest! {
     #[test]
     fn every_chain_knows_how_far_its_input_came(
         first in (inputs(), cuts()),
-        ops in prop::collection::vec(ops(), 0..6),
+        ops in prop::collection::vec(some_ops(), 0..6),
         // Windows of one second without records show every time that the input came to.
         length in prop_oneof![2 => Just(1), 1 => 3..15_u64],
         limit in prop_oneof![1 => Just(1), 1 => 0..60_u64],
         seed in any::<u64>(),
         read_before in 0..3_usize,
     ) {
-        check(&first, &ops, (length, limit), seed, read_before)?;
+        check(&first, &ops.concat(), (length, limit), seed, read_before)?;
     }
 }

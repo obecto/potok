@@ -704,6 +704,36 @@ fn an_error_that_waits_does_not_take_back_the_time() {
     }
 }
 
+/// The signal at 200 ends a window at 140, and the next step fails with that. The input came to 200.
+#[test]
+fn an_error_after_a_signal_does_not_take_back_the_time() {
+    let left = || seconds([10]).concat(seconds([11]).window(130).records(1).map(|w| w.end));
+    let right = || events(vec![Record(20, 20), CompleteTo(200)]);
+    let check = |runtime: &TestRuntime, right: Pipeline<BoxedEvents>, way: usize| {
+        let windows = right.window(140).records(1);
+        let failing = match way {
+            0 => windows.try_map(|_| Err("bad")).boxed(),
+            1 => windows.boxed().try_map(|_| Err("bad")).boxed(),
+            2 => windows
+                .map(|w| vec![w])
+                .flatten()
+                .try_map(|_| Err("bad"))
+                .boxed(),
+            _ => windows.graph(|w| w).try_map(|_| Err("bad")).boxed(),
+        };
+        let windows = minutes_before_an_error(runtime, left().merge(failing));
+        assert_eq!(windows, TO_130, "way {way}");
+    };
+    for way in 0..4 {
+        let runtime = TestRuntime::new(0);
+        check(&runtime, right(), way);
+        for capacity in [1, 8] {
+            let buffered = right().buffer_on(capacity, runtime.clone());
+            check(&runtime, buffered.boxed(), way);
+        }
+    }
+}
+
 /// The key of an error says nothing about the input.
 #[test]
 fn an_error_with_a_late_key_does_not_move_the_time() {

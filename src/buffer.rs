@@ -179,6 +179,11 @@ where
             unreachable!("it was just started")
         };
         let (item, last_time) = match ready!(reader.poll_receive(cx)) {
+            Some(Message::Item(Ok(Event::CompleteTo(key)))) => {
+                // A later step can fail with a window that ends now.
+                let last = Some(key.clone());
+                (Some(Ok(Event::CompleteTo(key))), Some(last))
+            }
             Some(Message::Item(item)) => (Some(item), None),
             Some(Message::Beyond(message)) => (Some(message.0), Some(message.1)),
             Some(Message::End(last)) => (None, Some(last)),

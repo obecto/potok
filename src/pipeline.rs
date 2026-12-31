@@ -1115,11 +1115,12 @@ where
         let Some(source) = &mut self.0 else {
             return Poll::Ready(None);
         };
-        let item = ready!(source.poll_next_unpin(cx));
-        if !matches!(item, Some(Ok(_))) {
+        // Without `ready!`, because taking the item out here often costs extra copies of it.
+        let item = source.poll_next_unpin(cx);
+        if matches!(item, Poll::Ready(None | Some(Err(_)))) {
             self.0 = None;
         }
-        Poll::Ready(item)
+        item
     }
 }
 

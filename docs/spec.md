@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 19 · 31 December 2026**
+**Draft 20 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -63,6 +63,21 @@ let range = readings.graph(|r| {
 In the other examples `readings` is already a pipeline. The records in a graph must be `Clone`. Handing
 a record to the steps makes a copy only for the second and later uses of a handle. A step that remembers
 records, such as `combine_latest`, makes its own copies as well.
+
+A part of a graph that is needed more than once is an ordinary function. It names the type of the key and of
+the records. With `K: Key` it works for every pipeline, with or without a time:
+
+```rust
+fn highest<K: Key>(level: Handle<'_, K, u32>) -> Handle<'_, K, u32> {
+    level.accumulate(0, |top, level| *top = level.max(*top))
+}
+
+let both = readings.graph(|r| {
+    let indoors = highest(r.map(|x| x.indoors));
+    let outdoors = highest(r.map(|x| x.outdoors));
+    indoors.combine_latest(outdoors)
+});
+```
 
 A stream can also be written as an async function that reads any number of inputs. Inside, it can
 combine them, call other services or run a graph. This is the general form, and it is always available:
@@ -384,8 +399,8 @@ When streams are combined, the result has a key only if its order is the order o
   `join_within` has the later of its two times.
 - `with_latest_from` and `zip_latest` keep the key of the main input.
 - `concat` keeps the keys and the signals. The second input must go on where the first one stopped. A record
-  that goes back in time there is an error like any other. A signal of the second input that says nothing new is
-  left out: one at or before the last signal, or before the last record.
+  that goes back in time there is an error like any other. A signal from the second input is left out only if
+  its key is at or below the first input's latest `CompleteTo`, or below the first input's last record key.
 - `union` and `combine_latest` follow the order of arrival, and `zip` pairs records of different times, so their
   result has no key. `keyed` can name one again if the records are in order.
 

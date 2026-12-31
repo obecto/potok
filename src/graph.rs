@@ -39,10 +39,14 @@ use crate::watch::{Source, Steps};
 /// });
 /// ```
 ///
-/// The third parameter is [`CanFail`] for the result of [`try_map`](Self::try_map), and can be left
+/// `K` is the type of the key and `T` the one of the records. A function that takes a handle can leave
+/// the key open with `K: Key`, and then works for every stream, also for one without keys. All
+/// handles of a graph have the same `K`.
+///
+/// The last parameter is [`CanFail`] for the result of [`try_map`](Self::try_map), and can be left
 /// out otherwise.
-pub struct Handle<'g, T, M = ()> {
-    graph: &'g Builder,
+pub struct Handle<'g, K, T, M = ()> {
+    graph: &'g Builder<K>,
     slot: usize,
     /// The nearest `flatten` before this point.
     items_of: Option<usize>,
@@ -53,21 +57,21 @@ pub struct Handle<'g, T, M = ()> {
 /// Marks a [`Handle`] whose step can fail, so it has [`on_error`](Handle::on_error).
 ///
 /// Apart from that it is a handle like the others. To pass it to a function that takes a
-/// `Handle<T>`, write the function for any `Handle<T, M>`.
+/// `Handle<K, T>`, write the function for any `Handle<K, T, M>`.
 pub enum CanFail {}
 
 /// `Cell` makes the lifetime invariant, so handles of two graphs cannot be mixed.
 type Brand<'g> = Cell<&'g ()>;
 
-impl<T, M> Clone for Handle<'_, T, M> {
+impl<K, T, M> Clone for Handle<'_, K, T, M> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, M> Copy for Handle<'_, T, M> {}
+impl<K, T, M> Copy for Handle<'_, K, T, M> {}
 
-impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
+impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
     /// Changes each record.
     ///
     /// ```
@@ -82,7 +86,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// # }).unwrap();
     /// ```
     #[track_caller]
-    pub fn map<U>(self, mut f: impl FnMut(T) -> U + Send + 'static) -> Handle<'g, U>
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U + Send + 'static) -> Handle<'g, K, U>
     where
         U: Send + 'static,
     {
@@ -109,7 +113,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     pub fn try_map<U, E>(
         self,
         mut f: impl FnMut(T) -> Result<U, E> + Send + 'static,
-    ) -> Handle<'g, U, CanFail>
+    ) -> Handle<'g, K, U, CanFail>
     where
         U: Send + 'static,
         E: Into<BoxError>,
@@ -134,7 +138,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// # }).unwrap();
     /// ```
     #[track_caller]
-    pub fn filter(self, mut f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, T> {
+    pub fn filter(self, mut f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, K, T> {
         self.step(Step::here("filter"), move |value| Ok(value.filter(&mut f)))
     }
 
@@ -152,7 +156,10 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// # }).unwrap();
     /// ```
     #[track_caller]
-    pub fn filter_map<U>(self, mut f: impl FnMut(T) -> Option<U> + Send + 'static) -> Handle<'g, U>
+    pub fn filter_map<U>(
+        self,
+        mut f: impl FnMut(T) -> Option<U> + Send + 'static,
+    ) -> Handle<'g, K, U>
     where
         U: Send + 'static,
     {
@@ -178,7 +185,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// # }).unwrap();
     /// ```
     #[track_caller]
-    pub fn skip(self, count: usize) -> Handle<'g, T> {
+    pub fn skip(self, count: usize) -> Handle<'g, K, T> {
         let mut keep = after(count);
         self.step(
             Step::here("skip"),
@@ -189,7 +196,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// Leaves out the records before the first one that does not match, like
     /// [`Pipeline::skip_while`](crate::Pipeline::skip_while).
     #[track_caller]
-    pub fn skip_while(self, f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, T> {
+    pub fn skip_while(self, f: impl FnMut(&T) -> bool + Send + 'static) -> Handle<'g, K, T> {
         let mut keep = from_the_first_other(f);
         self.step(Step::here("skip_while"), move |value| {
             Ok(value.filter(&mut keep))
@@ -203,7 +210,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     ///
     /// If the count is 0.
     #[track_caller]
-    pub fn unique(self, count: usize) -> Handle<'g, T>
+    pub fn unique(self, count: usize) -> Handle<'g, K, T>
     where
         T: Eq + Hash,
     {
@@ -234,7 +241,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         self,
         mut state: A,
         mut f: impl FnMut(&mut A, T) + Send + 'static,
-    ) -> Handle<'g, A>
+    ) -> Handle<'g, K, A>
     where
         A: Clone + Send + 'static,
     {
@@ -276,7 +283,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     ///
     /// If the size is 0.
     #[track_caller]
-    pub fn chunks(self, size: usize) -> Handle<'g, Vec<T>> {
+    pub fn chunks(self, size: usize) -> Handle<'g, K, Vec<T>> {
         assert!(size > 0, "a chunk needs room for at least one record");
         let (input, items_of) = (self.slot, self.items_of);
         let mut program = self.graph.0.borrow_mut();
@@ -320,7 +327,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     ///
     /// If the size is 0.
     #[track_caller]
-    pub fn sliding(self, size: usize) -> Handle<'g, Vec<T>> {
+    pub fn sliding(self, size: usize) -> Handle<'g, K, Vec<T>> {
         assert!(size > 0, "`sliding` needs at least one record");
         let mut last = Vec::new();
         self.step(Step::here("sliding"), move |value| {
@@ -367,7 +374,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         self,
         mut group: impl FnMut(&T) -> G + Send + 'static,
         capacity: usize,
-    ) -> GroupHandle<'g, G, T>
+    ) -> GroupHandle<'g, K, G, T>
     where
         G: Eq + Hash + Clone + Send + 'static,
     {
@@ -409,7 +416,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// # }).unwrap();
     /// ```
     #[track_caller]
-    pub fn flatten(self) -> Handle<'g, T::Item>
+    pub fn flatten(self) -> Handle<'g, K, T::Item>
     where
         T: IntoIterator<Item: Send + 'static, IntoIter: Send + 'static>,
     {
@@ -471,7 +478,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// through a different one, while the graph is built. One branch then has several records where
     /// the other has a single one, and there is no "same record" at which they could meet.
     #[track_caller]
-    pub fn combine_latest<U, N>(self, other: Handle<'g, U, N>) -> Handle<'g, (T, U)>
+    pub fn combine_latest<U, N>(self, other: Handle<'g, K, U, N>) -> Handle<'g, K, (T, U)>
     where
         U: Clone + Send + 'static,
     {
@@ -510,7 +517,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     /// When the branches went through different [`flatten`](Self::flatten) steps, as in
     /// [`combine_latest`](Self::combine_latest).
     #[track_caller]
-    pub fn with_latest_from<U, N>(self, other: Handle<'g, U, N>) -> Handle<'g, (T, U)>
+    pub fn with_latest_from<U, N>(self, other: Handle<'g, K, U, N>) -> Handle<'g, K, (T, U)>
     where
         U: Clone + Send + 'static,
     {
@@ -529,9 +536,9 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
     fn join<U, N, V>(
         self,
         operator: &'static str,
-        other: Handle<'g, U, N>,
+        other: Handle<'g, K, U, N>,
         mut f: impl FnMut(Option<T>, Option<U>) -> Option<V> + Send + 'static,
-    ) -> Handle<'g, V>
+    ) -> Handle<'g, K, V>
     where
         U: Clone + Send + 'static,
         V: Send + 'static,
@@ -557,7 +564,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         self,
         step: Step,
         mut f: impl FnMut(Option<T>) -> Result<Option<U>, BoxError> + Send + 'static,
-    ) -> Handle<'g, U> {
+    ) -> Handle<'g, K, U> {
         let input = self.slot;
         let mut program = self.graph.0.borrow_mut();
         let output = program.connect::<T, U>(input);
@@ -569,7 +576,7 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         self.at(output, self.items_of)
     }
 
-    fn at<U>(self, slot: usize, items_of: Option<usize>) -> Handle<'g, U> {
+    fn at<U>(self, slot: usize, items_of: Option<usize>) -> Handle<'g, K, U> {
         Handle {
             graph: self.graph,
             slot,
@@ -586,14 +593,15 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
 /// Unlike a [`Handle`], it can be used only once, and that step takes it. For two steps, call
 /// `group_by` twice, or use the result of the first step again.
 #[must_use = "the next step says what to do with each group"]
-pub struct GroupHandle<'g, G, T> {
+pub struct GroupHandle<'g, K, G, T> {
     /// Each record with its group and the number of the group, counted from 0 in the order in which
     /// they appeared.
-    records: Handle<'g, (G, usize, T)>,
+    records: Handle<'g, K, (G, usize, T)>,
 }
 
-impl<'g, G, T> GroupHandle<'g, G, T>
+impl<'g, K, G, T> GroupHandle<'g, K, G, T>
 where
+    K: Key,
     G: Clone + Send + 'static,
     T: Clone + Send + 'static,
 {
@@ -604,7 +612,7 @@ where
         self,
         start: A,
         mut f: impl FnMut(&mut A, T) + Send + 'static,
-    ) -> Handle<'g, (G, A)>
+    ) -> Handle<'g, K, (G, A)>
     where
         A: Clone + Send + 'static,
     {
@@ -620,7 +628,7 @@ where
     ///
     /// If the size is 0.
     #[track_caller]
-    pub fn sliding(self, size: usize) -> Handle<'g, (G, Vec<T>)> {
+    pub fn sliding(self, size: usize) -> Handle<'g, K, (G, Vec<T>)> {
         assert!(size > 0, "`sliding` needs at least one record");
         self.each(Step::here("sliding"), Vec::new(), move |last, value| {
             push_last(last, size, value)
@@ -632,7 +640,7 @@ where
         step: Step,
         start: A,
         mut f: impl FnMut(&mut A, T) -> Option<U> + Send + 'static,
-    ) -> Handle<'g, (G, U)>
+    ) -> Handle<'g, K, (G, U)>
     where
         A: Clone + Send + 'static,
         U: Send + 'static,
@@ -651,7 +659,7 @@ where
     }
 }
 
-impl<'g, T> Handle<'g, T, CanFail> {
+impl<'g, K: Key, T> Handle<'g, K, T, CanFail> {
     /// Decides what happens when the function of this [`try_map`](Self::try_map) fails.
     ///
     /// `g` gets the error, with the key of the record, and returns the value to go on with,
@@ -687,7 +695,7 @@ impl<'g, T> Handle<'g, T, CanFail> {
     pub fn on_error(
         self,
         mut g: impl FnMut(Error) -> Result<Option<T>, BoxError> + Send + 'static,
-    ) -> Handle<'g, T>
+    ) -> Handle<'g, K, T>
     where
         T: Send + 'static,
     {
@@ -709,8 +717,8 @@ impl<'g, T> Handle<'g, T, CanFail> {
     }
 }
 
-impl<'g, T, M> Handle<'g, T, M> {
-    fn marked<N>(self) -> Handle<'g, T, N> {
+impl<'g, K, T, M> Handle<'g, K, T, M> {
+    fn marked<N>(self) -> Handle<'g, K, T, N> {
         Handle {
             graph: self.graph,
             slot: self.slot,
@@ -721,33 +729,33 @@ impl<'g, T, M> Handle<'g, T, M> {
     }
 }
 
-struct Builder(RefCell<Program>);
+struct Builder<K>(RefCell<Program<K>>);
 
 /// A step of a graph. It reads its slots and fills exactly one.
-struct Node {
+struct Node<K> {
     step: Step,
-    run: Run,
+    run: Run<K>,
     /// Fills the slot in place of `run` when that fails.
-    on_error: Option<OnError>,
+    on_error: Option<OnError<K>>,
 }
 
-type Run = Box<dyn FnMut(&mut Slots) -> Result<(), BoxError> + Send>;
-type OnError = Box<dyn FnMut(Error, &mut Slots) -> Result<(), Error> + Send>;
+type Run<K> = Box<dyn FnMut(&mut Slots<K>) -> Result<(), BoxError> + Send>;
+type OnError<K> = Box<dyn FnMut(Error, &mut Slots<K>) -> Result<(), Error> + Send>;
 
 /// The steps of a graph in the order in which they were added.
 ///
 /// A step can only use handles that already exist, so this order always runs a step after
 /// everything it depends on.
-struct Program {
-    nodes: Vec<Node>,
-    slots: Slots,
+struct Program<K> {
+    nodes: Vec<Node<K>>,
+    slots: Slots<K>,
     /// The `flatten` steps.
     flattens: Vec<usize>,
     /// How many passes there were after the end of the input.
     finished: usize,
 }
 
-impl Program {
+impl<K: Key> Program<K> {
     /// Adds a slot for the result of a step that reads `input`.
     fn connect<T: Send + 'static, U: Send + 'static>(&mut self, input: usize) -> usize {
         self.slots.add_use::<T>(input);
@@ -757,7 +765,7 @@ impl Program {
     fn add(
         &mut self,
         step: Step,
-        run: impl FnMut(&mut Slots) -> Result<(), BoxError> + Send + 'static,
+        run: impl FnMut(&mut Slots<K>) -> Result<(), BoxError> + Send + 'static,
     ) {
         self.nodes.push(Node {
             step,
@@ -767,19 +775,16 @@ impl Program {
     }
 
     /// The step that fills a slot. The first slot is the input, and each step has added one.
-    fn node_of(&mut self, slot: usize) -> &mut Node {
+    fn node_of(&mut self, slot: usize) -> &mut Node<K> {
         &mut self.nodes[slot - 1]
     }
 
     /// Runs every step once, for the record in the first slot or, without one, for the next item of an
-    /// unfinished `flatten`. `key` is the one of the record, for an error.
-    fn run<U: Send + 'static>(
-        &mut self,
-        key: &impl Key,
-        output: usize,
-    ) -> Result<Option<U>, Error> {
+    /// unfinished `flatten`.
+    fn run<U: Send + 'static>(&mut self, output: usize) -> Result<Option<U>, Error> {
         for node in &mut self.nodes {
             if let Err(cause) = (node.run)(&mut self.slots) {
+                let key = &self.slots.key();
                 match &mut node.on_error {
                     Some(handle) => {
                         let error = Error::caused_by(node.step, cause).at_key(key);
@@ -818,9 +823,10 @@ impl Program {
 }
 
 /// The values that the steps of a graph pass to each other while one record goes through it.
-#[derive(Default)]
-struct Slots {
+struct Slots<K> {
     values: Vec<Box<dyn Any + Send>>,
+    /// The key of the record that is going through the graph.
+    key: Option<K>,
     /// The `flatten` whose next item goes through the graph now.
     resume: Option<usize>,
     /// The `flatten` steps that may still have items, the innermost last.
@@ -839,7 +845,11 @@ struct Slot<T> {
     left: usize,
 }
 
-impl Slots {
+impl<K: Key> Slots<K> {
+    fn key(&self) -> K {
+        self.key.clone().expect("a record set the key")
+    }
+
     fn add<T: Send + 'static>(&mut self) -> usize {
         self.values.push(Box::new(Slot::<T> {
             value: None,
@@ -879,10 +889,8 @@ impl Slots {
 
 pub(crate) struct Graph<S, K, T, U> {
     source: Fused<S>,
-    program: Program,
+    program: Program<K>,
     output: usize,
-    /// The key of the record that is going through the graph.
-    key: Option<K>,
     /// The latest signal that came while a chunk was filling. It goes on before the next record,
     /// which is later, so its results are later too. At the end of the input it goes on last, and
     /// after an error not at all.
@@ -896,14 +904,22 @@ pub(crate) struct Graph<S, K, T, U> {
 
 impl<S, K, T, U> Graph<S, K, T, U>
 where
+    K: Key,
     T: Clone + Send + 'static,
     U: Send + 'static,
 {
     pub(crate) fn new<M>(
         source: Fused<S>,
-        build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U, M>,
+        build: impl for<'g> FnOnce(Handle<'g, K, T>) -> Handle<'g, K, U, M>,
     ) -> Self {
-        let mut slots = Slots::default();
+        let mut slots = Slots {
+            values: Vec::new(),
+            key: None,
+            resume: None,
+            unfinished: Vec::new(),
+            filling: 0,
+            finish: None,
+        };
         let input = slots.add::<T>();
         let builder = Builder(RefCell::new(Program {
             nodes: Vec::new(),
@@ -925,7 +941,6 @@ where
             source,
             program,
             output,
-            key: None,
             signal: None,
             has_record: false,
             ended: false,
@@ -963,7 +978,7 @@ where
                 match ready!(Pin::new(&mut this.source).poll_next(cx)) {
                     Some(Ok(Event::Record(key, value))) => {
                         this.program.slots.put(0, Some(value));
-                        this.key = Some(key);
+                        this.program.slots.key = Some(key);
                         if let Some(signal) = this.signal.take() {
                             this.has_record = true;
                             return Poll::Ready(Some(Ok(Event::CompleteTo(signal))));
@@ -984,10 +999,10 @@ where
                     }
                 }
             }
-            let key = this.key.as_ref().expect("a record set the key");
-            match this.program.run::<U>(key, this.output) {
+            match this.program.run::<U>(this.output) {
                 Ok(Some(value)) => {
-                    return Poll::Ready(Some(Ok(Event::Record(key.clone(), value))));
+                    let key = this.program.slots.key();
+                    return Poll::Ready(Some(Ok(Event::Record(key, value))));
                 }
                 Ok(None) => ready!(this.turn.poll_go_on(cx)),
                 Err(error) => return Poll::Ready(Some(Err(error))),

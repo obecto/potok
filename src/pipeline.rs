@@ -402,9 +402,9 @@ where
     /// A part that is needed in several graphs is an ordinary function:
     ///
     /// ```
-    /// use potok::prelude::*;
+    /// use potok::{Key, prelude::*};
     ///
-    /// fn smooth(value: Handle<'_, f64>, weight: f64) -> Handle<'_, f64> {
+    /// fn smooth<K: Key>(value: Handle<'_, K, f64>, weight: f64) -> Handle<'_, K, f64> {
     ///     let smoothed = value.accumulate(None, move |last: &mut Option<f64>, x| {
     ///         *last = Some(last.map_or(x, |last| last + weight * (x - last)));
     ///     });
@@ -419,7 +419,7 @@ where
     /// ```
     pub fn graph<U, M>(
         self,
-        build: impl for<'g> FnOnce(Handle<'g, T>) -> Handle<'g, U, M>,
+        build: impl for<'g> FnOnce(Handle<'g, K, T>) -> Handle<'g, K, U, M>,
     ) -> Pipeline<impl Source<Key = K, Record = U>>
     where
         T: Clone + Send + 'static,

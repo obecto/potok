@@ -10,7 +10,7 @@ use futures::executor::block_on;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::{FutureExt, Stream};
 use potok::prelude::*;
-use potok::{ErrorKind, EventResult, Source};
+use potok::{ErrorKind, EventResult, Key, Source};
 use proptest::prelude::*;
 use support::TestRuntime;
 use support::items::{Item, Record, delays, input, read, start};
@@ -89,7 +89,10 @@ fn records<K: potok::Key, T>(pipeline: Pipeline<impl Source<Key = K, Record = T>
 }
 
 /// The chunks of a graph together with a second branch.
-fn chunks_of_items(items: Handle<'_, Record>, size: usize) -> Handle<'_, (Vec<Record>, usize)> {
+fn chunks_of_items<K: Key>(
+    items: Handle<'_, K, Record>,
+    size: usize,
+) -> Handle<'_, K, (Vec<Record>, usize)> {
     let count = items.accumulate(0, |count, _| *count += 1);
     items.chunks(size).combine_latest(count)
 }

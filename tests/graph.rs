@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use futures::executor::block_on;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
+use potok::{Key, Unkeyed};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -46,9 +47,61 @@ fn the_graph_of_the_specification() {
     assert_eq!(collect(range).unwrap(), [3.0, 10.0]);
 }
 
+/// The example of section 2 for a part that is needed more than once, with and without a time.
+#[test]
+fn the_function_of_the_specification() {
+    #[derive(Clone)]
+    struct Levels {
+        indoors: u32,
+        outdoors: u32,
+    }
+    fn highest<K: Key>(level: Handle<'_, K, u32>) -> Handle<'_, K, u32> {
+        level.accumulate(0, |top, level| *top = level.max(*top))
+    }
+    fn both<K: Key>(r: Handle<'_, K, Levels>) -> Handle<'_, K, (u32, u32)> {
+        let indoors = highest(r.map(|x| x.indoors));
+        let outdoors = highest(r.map(|x| x.outdoors));
+        indoors.combine_latest(outdoors)
+    }
+    let readings = || {
+        let levels = [(3, 8), (5, 6), (4, 9)];
+        stream::iter(levels.map(|(indoors, outdoors)| Levels { indoors, outdoors }))
+    };
+    let expected = [(3, 8), (5, 8), (5, 9)];
+    assert_eq!(
+        collect(readings().pipeline().graph(both)).unwrap(),
+        expected
+    );
+    let mut minute = 0;
+    let keyed = readings().keyed(move |_| {
+        minute += 1;
+        minute
+    });
+    assert_eq!(collect(keyed.graph(both)).unwrap(), expected);
+}
+
 /// A part that several graphs can use.
-fn above(value: Handle<'_, f64>, limit: f64) -> Handle<'_, usize> {
+fn above<K: Key>(value: Handle<'_, K, f64>, limit: f64) -> Handle<'_, K, usize> {
     value.accumulate(0, move |count, x| *count += usize::from(x > limit))
+}
+
+#[test]
+fn a_part_can_leave_the_key_open_or_name_it() {
+    fn of_days(value: Handle<'_, u32, f64>) -> Handle<'_, u32, usize> {
+        above(value, 20.0)
+    }
+    fn without_keys(value: Handle<'_, Unkeyed, f64>) -> Handle<'_, Unkeyed, usize> {
+        above(value, 20.0)
+    }
+    let days = || stream::iter([(1_u32, 19.0), (3, 26.0), (4, 21.0)]);
+
+    let keyed = days().keyed(|r| r.0).map(|r| r.1).graph(of_days);
+    let events: Vec<_> = block_on(keyed.into_events().try_collect()).unwrap();
+    let expected = [(1, 0), (3, 1), (4, 2)].map(|(day, count)| Event::Record(day, count));
+    assert_eq!(events, expected);
+
+    let unkeyed = days().pipeline().map(|r| r.1).graph(without_keys);
+    assert_eq!(collect(unkeyed).unwrap(), [0, 1, 2]);
 }
 
 #[test]
@@ -93,7 +146,7 @@ fn only_a_second_use_clones() {
     assert_eq!(clones.load(Ordering::SeqCst), 0, "a line moves its records");
 
     // A step that remembers a record copies it only for a result.
-    fn none(r: Handle<'_, Counted>) -> Handle<'_, i32> {
+    fn none<K: Key>(r: Handle<'_, K, Counted>) -> Handle<'_, K, i32> {
         r.map(|_| 1).filter(|_| false)
     }
     collect(source().graph(|r| r.map(|r| r).combine_latest(none(r)))).unwrap();
@@ -313,7 +366,7 @@ fn mix(values: &[Value]) -> Value {
     (mixed, values[values.len() - 1].1)
 }
 
-fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
+fn build<'g, K: Key>(input: Handle<'g, K, Value>, nodes: &[Node]) -> Handle<'g, K, Value> {
     let mut handles = vec![input];
     for node in nodes {
         let at = |index: &usize| handles[index % handles.len()];
@@ -441,8 +494,11 @@ proptest! {
         nodes in vec(node(), 1..10),
     ) {
         let records: Vec<Value> = input.iter().copied().zip(0..).collect();
-        let result = stream::iter(records).pipeline().graph(|n| build(n, &nodes));
-        prop_assert_eq!(collect(result).unwrap(), expected(&input, &nodes));
+        let expected = expected(&input, &nodes);
+        let result = stream::iter(records.clone()).pipeline().graph(|n| build(n, &nodes));
+        prop_assert_eq!(collect(result).unwrap(), expected.clone());
+        let result = stream::iter(records).keyed(|x| x.1).graph(|n| build(n, &nodes));
+        prop_assert_eq!(collect(result).unwrap(), expected);
     }
 
     /// Not only the same items, but in the same order with the calls of the iterators.
@@ -458,7 +514,7 @@ proptest! {
     fn flatten_in_a_graph_equals_flatten_before_it(
         input in vec(vec(vec(-9_i64..9, 0..5), 0..5), 0..8),
     ) {
-        fn branches(x: Handle<'_, i64>) -> Handle<'_, (i64, i64)> {
+        fn branches<K: Key>(x: Handle<'_, K, i64>) -> Handle<'_, K, (i64, i64)> {
             x.filter(|x| x % 2 == 0).combine_latest(x.accumulate(0, |n, _| *n += 1))
         }
         let inside = stream::iter(input.clone())

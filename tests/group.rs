@@ -457,6 +457,29 @@ fn a_group_that_comes_back_comes_after_the_groups_that_started_before() {
     assert_eq!(all(sessions).0, expected);
 }
 
+/// Results for the same time: one that a record gives at once comes in the order of the input, and
+/// what the groups still hold comes last.
+#[test]
+fn the_first_group_comes_after_a_full_chunk_of_another() {
+    let input = [At(1, 'a'), At(2, 'b'), At(3, 'b')];
+    let (seen, _) = all(events(input).group_by(|g| *g, 9).chunks(2));
+    let expected = [
+        (3, Some(('b', vec!['b', 'b']))),
+        (3, Some(('a', vec!['a']))),
+    ];
+    assert_eq!(seen, expected);
+}
+
+/// The last record shows that the time of 'b' has come. It also fills the chunk of 'a', which
+/// started first.
+#[test]
+fn an_idle_group_comes_before_the_result_of_the_record() {
+    let input = [At(1, 'a'), At(2, 'b'), At(3, 'a'), At(7, 'a')];
+    let (seen, _) = all(events(input).group_by(|g| *g, 9).idle(5).chunks(3));
+    let expected = [(7, Some(('b', vec!['b']))), (7, Some(('a', vec!['a'; 3])))];
+    assert_eq!(seen, expected);
+}
+
 /// It may end exactly `idle` after the last record, and the next one would end later.
 #[test]
 fn the_last_empty_window_ends_at_most_idle_after_the_last_record() {

@@ -209,8 +209,17 @@ let totals = payments
 `group_by` works with `accumulate`, `changes`, `chunks`, `sliding`, `window` and `session`. The result is the
 group together with the value, and the grouping ends after that one step. More than `n` active groups are an
 error. With `idle(d)`, a group ends when it has had no record for `d` in the time of the data, and starts anew
-if it comes back. When several groups have a result for the same time, they come out in the order in which they
-started. A group that ended and comes back starts again.
+if it comes back.
+
+The results of the groups come out in this order, even if their times are equal:
+
+- **Results whose time has come**, such as windows and the chunks of idle groups, come out before the record or
+  signal that shows it goes on.
+- **A result that a record gives at once**, such as a full chunk, follows the order of the input.
+- **What the groups still hold when the input ends** comes after everything else.
+
+If several results of the first or of the last kind have the same time, the group that started first comes first.
+A group that ended and comes back starts again.
 
 What a group still holds must not go back in time compared with the other groups:
 

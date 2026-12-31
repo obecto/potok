@@ -1,7 +1,7 @@
 //! A separate state for each group of records.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map};
 use std::hash::Hash;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -13,7 +13,7 @@ use crate::chunks::{keep_later, push_last};
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::{Fused, Pipeline};
-use crate::time::{Time, exactly_later};
+use crate::time::{Time, exactly_later_or_never};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
 use crate::window::{Sessions, Summary, Window, WindowInput, Windows};
@@ -55,8 +55,9 @@ where
     /// # }).unwrap();
     /// ```
     ///
-    /// When several groups have a result for the same time, they come out in the order in which they
-    /// started. A group that ended and comes back starts again.
+    /// When the time of several groups comes together, such as the end of their windows, the group that
+    /// started first comes first. The same holds for what they still hold when the input ends. A group
+    /// that ended and comes back starts again.
     ///
     /// # Errors
     ///
@@ -133,12 +134,10 @@ where
             distance != K::Distance::default(),
             "a group needs some time in which it is not idle"
         );
-        let end = move |last: &K| match last.later(&distance) {
-            Some(_) => exactly_later(last, &distance).map(Some),
-            None => Ok(None),
-        };
         Self {
-            idle: Some(Box::new(end)),
+            idle: Some(Box::new(move |last| {
+                exactly_later_or_never(last, &distance)
+            })),
             ..self
         }
     }
@@ -281,7 +280,8 @@ where
             next: None,
             signal: None,
             last: None,
-            ended: false,
+            ending: None,
+            unfinished: BTreeMap::new(),
             turn: Turn::default(),
         })
     }
@@ -509,7 +509,10 @@ struct Grouped<S, K, T, F, G, P: PerGroup<K, T>> {
     signal: Option<K>,
     /// The latest time of a record or a result.
     last: Option<K>,
-    ended: bool,
+    /// Set when the input has ended: the groups that have not been looked at since then.
+    ending: Option<hash_map::IntoIter<G, Group<K, P::State>>>,
+    /// The groups that still hold something at the end, in the order of their results.
+    unfinished: BTreeMap<(Moment<K>, u64), (G, P::State)>,
     turn: Turn,
 }
 
@@ -598,25 +601,30 @@ where
         Ok(Some(output))
     }
 
-    /// After the end of the input: makes a list of the groups that still hold something.
-    fn end(&mut self) {
-        self.ended = true;
-        self.due.clear();
-        let Some(last) = &self.last else { return };
-        for (name, group) in &self.groups {
-            if let Some(time) = self.each.unfinished(&group.state, last) {
-                self.due.insert((Moment(time), group.number), name.clone());
-            }
+    /// After the end of the input: looks at one more group. Returns `false` if there was none left.
+    ///
+    /// There can be many groups, so everything about them goes one by one, also giving up the list of
+    /// the times that are due. It has at most one entry for each group.
+    fn end_next(&mut self) -> bool {
+        self.due.pop_first();
+        let Some((name, group)) = self.ending.as_mut().and_then(Iterator::next) else {
+            return false;
+        };
+        let last = self.last.as_ref().expect("a group had a record");
+        if let Some(time) = self.each.unfinished(&group.state, last) {
+            let place = (Moment(time), group.number);
+            self.unfinished.insert(place, (name, group.state));
         }
+        true
     }
 
     /// The next result after the end of the input.
     fn finish(&mut self) -> Output<K, G, P::Output> {
-        let ((Moment(key), number), name) = self.due.pop_first()?;
-        let state = &mut self.groups.get_mut(&name)?.state;
-        let value = self.each.finish(state)?;
-        if let Some(time) = self.each.unfinished(state, &key) {
-            self.due.insert((Moment(time), number), name.clone());
+        let ((Moment(key), number), (name, mut state)) = self.unfinished.pop_first()?;
+        let value = self.each.finish(&mut state)?;
+        if let Some(time) = self.each.unfinished(&state, &key) {
+            let place = (Moment(time), number);
+            self.unfinished.insert(place, (name.clone(), state));
         }
         Some(Event::Record(key, (name, value)))
     }
@@ -637,7 +645,11 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
-            if this.ended {
+            if this.ending.is_some() {
+                if this.end_next() {
+                    ready!(this.turn.poll_go_on(cx));
+                    continue;
+                }
                 let last = this.finish();
                 let last = last.or_else(|| this.signal.take().map(Event::CompleteTo));
                 return Poll::Ready(last.map(Ok));
@@ -676,7 +688,7 @@ where
             match ready!(this.source.poll_next_unpin(cx)) {
                 Some(Ok(event)) => this.next = Some(event),
                 Some(Err(error)) => return Poll::Ready(Some(Err(error))),
-                None => this.end(),
+                None => this.ending = Some(std::mem::take(&mut this.groups).into_iter()),
             }
         }
     }

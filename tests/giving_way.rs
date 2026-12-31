@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::cell::Cell;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -403,5 +404,59 @@ fn many_groups_that_end_at_once() {
         }
         // Each group takes two rounds: one for its record and one for its end.
         assert!(turns > 2 * COUNT / TOO_MANY, "{turns} turns");
+    });
+}
+
+/// The name of a group. It counts how often names are cloned and dropped, on each thread.
+#[derive(PartialEq, Eq, Hash)]
+struct Name(usize);
+
+thread_local!(static NAMES: Cell<usize> = const { Cell::new(0) });
+
+impl Clone for Name {
+    fn clone(&self) -> Self {
+        NAMES.set(NAMES.get() + 1);
+        Self(self.0)
+    }
+}
+
+impl Drop for Name {
+    fn drop(&mut self) {
+        NAMES.set(NAMES.get() + 1);
+    }
+}
+
+/// The number of all pauses would not show one long poll, so this looks at each poll.
+fn no_poll_handles_many_names<T>(name: &str, groups: impl Stream<Item = T>, results: usize) {
+    let mut groups = pin!(groups);
+    let mut seen = 0;
+    loop {
+        let before = NAMES.get();
+        let result = groups
+            .as_mut()
+            .poll_next(&mut Context::from_waker(noop_waker_ref()));
+        let handled = NAMES.get() - before;
+        assert!(handled < TOO_MANY, "{name} handled {handled} names at once");
+        match result {
+            Poll::Ready(Some(_)) => seen += 1,
+            Poll::Ready(None) => break,
+            Poll::Pending => {}
+        }
+    }
+    assert_eq!(seen, results, "{name}");
+}
+
+#[test]
+fn the_end_of_many_groups() {
+    const COUNT: usize = 10_000;
+    within_limit(|| {
+        let groups = || {
+            let source = stream::iter(0..COUNT).keyed(|_| 1_u64);
+            source.group_by(|x| Name(*x), COUNT)
+        };
+        no_poll_handles_many_names("chunks", groups().chunks(2), COUNT);
+        no_poll_handles_many_names("idle chunks", groups().idle(5).chunks(2), COUNT);
+        no_poll_handles_many_names("windows", groups().window(5).records(2), COUNT);
+        no_poll_handles_many_names("no results", groups().idle(5).sliding(2), 0);
     });
 }

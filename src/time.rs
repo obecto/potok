@@ -71,9 +71,20 @@ pub trait Time: Key + Ord {
 /// It is an error if the type cannot represent it exactly. This does not rely on the type: a time
 /// that does not move would otherwise give windows without an end.
 pub(crate) fn exactly_later<K: Time>(time: &K, distance: &K::Distance) -> Result<K, ErrorKind> {
-    time.later(distance)
-        .filter(|later| later > time && later.earlier(distance).as_ref() == Some(time))
-        .ok_or(ErrorKind::TimeOutOfRange)
+    exactly_later_or_never(time, distance)?.ok_or(ErrorKind::TimeOutOfRange)
+}
+
+/// The same, but `None` for a time that would come after the largest one of the type.
+pub(crate) fn exactly_later_or_never<K: Time>(
+    time: &K,
+    distance: &K::Distance,
+) -> Result<Option<K>, ErrorKind> {
+    match time.later(distance) {
+        Some(later) if later <= *time || later.earlier(distance).as_ref() != Some(time) => {
+            Err(ErrorKind::TimeOutOfRange)
+        }
+        later => Ok(later),
+    }
 }
 
 impl Time for SystemTime {

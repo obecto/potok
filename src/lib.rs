@@ -26,7 +26,8 @@
 //! # }).unwrap();
 //! ```
 //!
-//! The library is being built. It has the core operators of its specification so far.
+//! This is a preliminary version, so the interface may still change. The README lists what works today
+//! and what is still to come.
 //!
 //! # Features
 //!

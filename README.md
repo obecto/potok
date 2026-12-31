@@ -8,7 +8,7 @@
 
 <p align="center"><sub>Rust 1.85+ · async · futures::Stream · Tokio (optional)</sub></p>
 
-<p align="center"><a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp; <a href="#more-examples">Examples</a> &nbsp;·&nbsp; <a href="#what-works-today">What works today</a> &nbsp;·&nbsp; <a href="#limitations">Limitations</a> &nbsp;·&nbsp; <a href="docs/spec.md">Specification</a></p>
+<p align="center"><a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp; <a href="#more-examples">Examples</a> &nbsp;·&nbsp; <a href="#what-works-today">What&nbsp;works&nbsp;today</a> &nbsp;·&nbsp; <a href="#limitations">Limitations</a> &nbsp;·&nbsp; <a href="docs/spec.md">Specification</a></p>
 
 <p align="center">
   <picture>
@@ -302,6 +302,7 @@ one, the time of the record. The results before it come out first.
 | **Group** | `group_by`, `chunks`, `sliding`, `window`, `session` |
 | **Combine** | `merge`, `union`, `concat`, `join_as_of`, `combine_latest`, `with_latest_from`, `graph` |
 | **Order** | `sort_by_time`, `sort_events`, `on_late` |
+| **Repeat** a failed call | `retry`, `retry_on` |
 | **Run** | `sink`, `buffer`, `buffer_on`, `watch` |
 
 The documentation describes them all, most with an example. To read it, run
@@ -323,7 +324,6 @@ The documentation describes them all, most with an example. To read it, run
 
 These are **not in the code yet**. There is no date for them.
 
-- Repeating a failed call: `retry`
 - Several independent readers of one stream: `share`
 - Joining records that are close in time: `join_within`
 - Fewer records when there are too many: `debounce`, `throttle` and `sample`

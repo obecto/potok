@@ -40,12 +40,10 @@ where
     }
 }
 
-/// Nanoseconds per record: the best round, the median, and the quarters below and above it.
-struct Cost {
-    best: f64,
-    low: f64,
-    median: f64,
-    high: f64,
+/// The median, with the quarter below and the one above it.
+fn quarters(mut values: Vec<f64>) -> [f64; 3] {
+    values.sort_by(f64::total_cmp);
+    [1, 2, 3].map(|part| values[(values.len() - 1) * part / 4])
 }
 
 /// The sender and the reader run on worker threads, as they would in a program.
@@ -59,7 +57,8 @@ fn time(runtime: &Tokio, variant: &Variant, records: u64) -> Duration {
     runtime.block_on(async { tokio::spawn(task).await.unwrap() })
 }
 
-fn measure(runtime: &Tokio, variants: &[Variant]) -> Vec<Cost> {
+/// Nanoseconds per record for each variant and round.
+fn measure(runtime: &Tokio, variants: &[Variant]) -> Vec<Vec<f64>> {
     let records: Vec<u64> = variants
         .iter()
         .map(|variant| {
@@ -83,17 +82,7 @@ fn measure(runtime: &Tokio, variants: &[Variant]) -> Vec<Cost> {
             samples[index].push(elapsed.as_nanos() as f64 / records[index] as f64);
         }
     }
-    let cost = |mut samples: Vec<f64>| {
-        samples.sort_by(f64::total_cmp);
-        let at = |part: usize| samples[(samples.len() - 1) * part / 4];
-        Cost {
-            best: samples[0],
-            low: at(1),
-            median: at(2),
-            high: at(3),
-        }
-    };
-    samples.into_iter().map(cost).collect()
+    samples
 }
 
 /// A record of `WORDS * 8` bytes.
@@ -217,7 +206,7 @@ fn small_steps<const W: usize>() -> Vec<Variant> {
             total(batches.flatten().map(step).map(step))
         }));
     }
-    // `map_async` does not exist yet. These are the two ways in which it could run its function.
+    // The two ways to run an async function for several records at a time.
     variants.push(variant(
         "async function, 8 at a time, same task",
         move |count| total(source(count).map(async |r| step(r)).buffered(8).pipeline()),
@@ -404,28 +393,166 @@ fn nanos_per_turn() -> f64 {
     (0..50).map(|_| sample()).fold(f64::INFINITY, f64::min)
 }
 
-/// Two equal steps, one after the other or with a buffer between them.
-fn two_steps(step: impl Fn(u64) -> u64 + Clone + Send + 'static) -> Vec<Variant> {
-    let first = {
-        let step = step.clone();
-        move |count| stream::iter(0..count).map(step.clone())
-    };
-    let alone = (first.clone(), step.clone());
+/// Two steps, one after the other or with a buffer between them.
+fn two_steps(
+    first: impl Fn(u64) -> u64 + Clone + Send + 'static,
+    second: impl Fn(u64) -> u64 + Clone + Send + 'static,
+) -> Vec<Variant> {
+    let first = move |count| stream::iter(0..count).map(first.clone());
+    let alone = (first.clone(), second.clone());
     let mut variants = vec![variant("no buffer", move |count| {
-        let (first, step) = alone.clone();
-        sum(first(count).pipeline().map(step))
+        let (first, second) = alone.clone();
+        sum(first(count).pipeline().map(second))
     })];
     for room in [1, 16, 1000] {
-        let (first, step) = (first.clone(), step.clone());
+        let (first, second) = (first.clone(), second.clone());
         variants.push(variant(format!("`buffer({room})`"), move |count| {
-            sum(first(count).pipeline().buffer(room).map(step.clone()))
+            sum(first(count).pipeline().buffer(room).map(second.clone()))
         }));
     }
     variants.push(variant(format!("batches of {BATCH}"), move |count| {
         let batches = first(count).chunks(BATCH).pipeline().buffer(4);
-        sum(batches.flatten().map(step.clone()))
+        sum(batches.flatten().map(second.clone()))
     }));
     variants
+}
+
+#[derive(Clone)]
+struct Reading {
+    time: u64,
+    value: f64,
+}
+
+/// Means over three lengths that meet, and a running value over the result.
+fn trend(reading: Handle<'_, u64, Reading>) -> Handle<'_, u64, u64> {
+    let mean = |length| {
+        let window = reading.window(length);
+        let window = window.accumulate((0.0, 0_u32), |(sum, count), r| {
+            *sum += r.value;
+            *count += 1;
+        });
+        window.map(|w| w.value.0 / f64::from(w.value.1))
+    };
+    let (short, middle, long) = (mean(10), mean(60), mean(300));
+    let trend = short
+        .with_latest_from(middle)
+        .with_latest_from(long)
+        .map(|((short, middle), long)| 2.0 * short - middle - long);
+    trend
+        .accumulate(0.0, |smooth, x| *smooth += (x - *smooth) * 0.1)
+        .map(f64::to_bits)
+}
+
+/// The state of one window in the plain code.
+struct Mean {
+    length: u64,
+    end: u64,
+    sum: f64,
+    count: u32,
+}
+
+impl Mean {
+    fn new(length: u64) -> Self {
+        Self {
+            length,
+            end: 0,
+            sum: 0.0,
+            count: 0,
+        }
+    }
+
+    fn end_by(&mut self, time: u64) -> Option<f64> {
+        if self.count == 0 || self.end > time {
+            return None;
+        }
+        let mean = self.sum / f64::from(self.count);
+        (self.sum, self.count) = (0.0, 0);
+        Some(mean)
+    }
+
+    fn add(&mut self, reading: &Reading) {
+        if self.count == 0 {
+            self.end = (reading.time / self.length + 1) * self.length;
+        }
+        self.sum += reading.value;
+        self.count += 1;
+    }
+}
+
+/// The same as [`trend`] in plain code. It relies on lengths that divide one another.
+struct Plain {
+    short: Mean,
+    middle: Mean,
+    long: Mean,
+    latest: (Option<f64>, Option<f64>),
+    smooth: f64,
+}
+
+impl Plain {
+    fn new() -> Self {
+        Self {
+            short: Mean::new(10),
+            middle: Mean::new(60),
+            long: Mean::new(300),
+            latest: (None, None),
+            smooth: 0.0,
+        }
+    }
+
+    fn end_by(&mut self, time: u64) -> Option<u64> {
+        self.latest.0 = self.middle.end_by(time).or(self.latest.0);
+        self.latest.1 = self.long.end_by(time).or(self.latest.1);
+        let short = self.short.end_by(time)?;
+        let (middle, long) = (self.latest.0?, self.latest.1?);
+        self.smooth += (2.0 * short - middle - long - self.smooth) * 0.1;
+        Some(self.smooth.to_bits())
+    }
+
+    fn add(&mut self, reading: &Reading) -> Option<u64> {
+        let result = self.end_by(reading.time);
+        self.short.add(reading);
+        self.middle.add(reading);
+        self.long.add(reading);
+        result
+    }
+
+    fn finish(mut self) -> Option<u64> {
+        self.end_by(self.short.end)
+    }
+}
+
+/// A pipeline as a program could have it, against plain code with the same result. Each record also
+/// takes so many turns of [`work`].
+fn graph_and_plain(turns: u64) -> Vec<Variant> {
+    let readings = move |count| {
+        (0..count).map(move |time| {
+            let value = work(time, turns) % 97;
+            black_box(Reading {
+                time,
+                value: value as f64,
+            })
+        })
+    };
+    vec![
+        variant("a loop without streams", move |count| async move {
+            let (mut plain, mut sum) = (Plain::new(), 0_u64);
+            for reading in readings(count) {
+                sum = sum.wrapping_add(plain.add(&reading).unwrap_or(0));
+            }
+            sum.wrapping_add(plain.finish().unwrap_or(0))
+        }),
+        variant("a loop that reads a pipeline", move |count| async move {
+            let (mut plain, mut sum) = (Plain::new(), 0_u64);
+            let mut readings = stream::iter(readings(count)).keyed(|r| r.time);
+            while let Some(reading) = readings.try_next().await.unwrap() {
+                sum = sum.wrapping_add(plain.add(&reading).unwrap_or(0));
+            }
+            sum.wrapping_add(plain.finish().unwrap_or(0))
+        }),
+        variant("`graph`", move |count| {
+            sum(stream::iter(readings(count)).keyed(|r| r.time).graph(trend))
+        }),
+    ]
 }
 
 async fn sum<K: potok::Key>(records: Pipeline<impl potok::Source<Key = K, Record = u64>>) -> u64 {
@@ -436,22 +563,44 @@ async fn sum<K: potok::Key>(records: Pipeline<impl potok::Source<Key = K, Record
 
 fn print_variants(runtime: &Tokio, variants: &[Variant]) {
     println!("| Variant | ns per record | Middle half of the rounds |\n|---|---:|---:|");
-    for (variant, cost) in variants.iter().zip(measure(runtime, variants)) {
-        println!(
-            "| {} | {:.1} | {:.1} to {:.1} |",
-            variant.name, cost.median, cost.low, cost.high
-        );
+    for (variant, times) in variants.iter().zip(measure(runtime, variants)) {
+        let [low, median, high] = quarters(times);
+        println!("| {} | {median:.1} | {low:.1} to {high:.1} |", variant.name);
     }
 }
 
+/// The parts of a time in each round, as the median and the quarters.
+fn share(part: impl Fn(usize) -> f64) -> String {
+    let [low, median, high] = quarters((0..ROUNDS).map(part).collect());
+    format!("{median:.2} ({low:.2} to {high:.2})")
+}
+
 fn print_two_steps(runtime: &Tokio, name: &str, variants: &[Variant]) {
-    let costs = measure(runtime, variants);
-    let cell = |cost: &Cost| {
-        let (median, best) = (cost.median / costs[0].median, cost.best / costs[0].best);
-        format!("{:.2} µs, {median:.2} ({best:.2})", cost.median / 1000.0)
+    let samples = measure(runtime, variants);
+    let cell = |times: &Vec<f64>| {
+        let [_, median, _] = quarters(times.clone());
+        let share = share(|round| times[round] / samples[0][round]);
+        format!("{:.2} µs, {share}", median / 1000.0)
     };
-    let cells: Vec<_> = costs.iter().map(cell).collect();
+    let cells: Vec<_> = samples.iter().map(cell).collect();
     println!("| {name} | {} |", cells.join(" | "));
+}
+
+fn print_graph_and_plain(runtime: &Tokio, nanos: f64, turns: u64) {
+    let variants = graph_and_plain(turns);
+    for count in [0, 1, 299, 300, 301, 12_345] {
+        let result = |variant: &Variant| runtime.block_on((variant.run)(count));
+        let results: Vec<_> = variants.iter().map(result).collect();
+        assert!(results.iter().all(|r| *r == results[0]), "{results:?}");
+    }
+    let samples = measure(runtime, &variants);
+    let cell = |times: &Vec<f64>| {
+        let [low, median, high] = quarters(times.clone());
+        format!("{median:.1} ({low:.1} to {high:.1})")
+    };
+    let cells: Vec<_> = samples.iter().map(cell).collect();
+    let part = share(|round| 1.0 - samples[1][round] / samples[2][round]);
+    println!("| {nanos} ns | {} | {part} |", cells.join(" | "));
 }
 
 fn main() {
@@ -461,28 +610,45 @@ fn main() {
         .unwrap();
     let one = Builder::new_current_thread().build().unwrap();
 
-    println!("## Two equal steps with a buffer between them, two worker threads\n");
+    println!("## Two steps with a buffer between them, two worker threads\n");
     println!(
-        "Median time per record, then its share of the time without a buffer, and in brackets"
+        "Median time per record, then its share of the time without a buffer in the same round,"
     );
-    println!("the same share for the best round of each. 0.50 would be perfect.\n");
-    println!("| One step | no buffer | `buffer(1)` | `buffer(16)` | `buffer(1000)` | batches |");
+    println!("with the quarters. For equal steps, 0.50 would be perfect.\n");
+    println!("| Steps | no buffer | `buffer(1)` | `buffer(16)` | `buffer(1000)` | batches |");
     println!("|---|---:|---:|---:|---:|---:|");
     let turn = nanos_per_turn();
-    for nanos in [100.0, 250.0, 500.0, 1e3, 2e3, 5e3, 1e4, 2e4] {
-        let turns = (nanos / turn) as u64;
-        print_two_steps(
-            &two,
-            &format!("computes for {:.2} µs", nanos / 1000.0),
-            &two_steps(move |x| work(x, turns)),
-        );
+    let turns = |nanos: f64| (nanos / turn) as u64;
+    let equal = [100.0, 250.0, 500.0, 1e3, 2e3, 5e3, 1e4, 2e4].map(|nanos| (nanos, nanos));
+    let light_first = [(1e3, 5e3), (2e3, 5e3), (2e3, 2e4), (5e3, 2e4), (1e4, 2e4)];
+    let light_last = light_first.map(|(light, heavy)| (heavy, light));
+    for (first, second) in [&equal[..], &light_first, &light_last].concat() {
+        let name = format!("{:.2} µs, then {:.2} µs", first / 1e3, second / 1e3);
+        let (first, second) = (turns(first), turns(second));
+        let variants = two_steps(move |x| work(x, first), move |x| work(x, second));
+        print_two_steps(&two, &name, &variants);
     }
     // Needs a thread but no processor, so other programs on the machine disturb it less.
     let hold = |x| {
         std::thread::sleep(Duration::from_micros(200));
         x
     };
-    print_two_steps(&two, "holds its thread for 200 µs", &two_steps(hold)[..4]);
+    print_two_steps(
+        &two,
+        "both hold their thread for 200 µs",
+        &two_steps(hold, hold)[..4],
+    );
+
+    println!("\n## Three windows that meet and a running value, one thread\n");
+    println!(
+        "Nanoseconds per record. The share is what `graph` adds to a loop that reads a pipeline,"
+    );
+    println!("as a part of its own time in the same round.\n");
+    println!("| Other work per record | loop | loop over a pipeline | `graph` | share |");
+    println!("|---|---:|---:|---:|---:|");
+    for nanos in [0.0, 100.0, 300.0, 1e3, 3e3] {
+        print_graph_and_plain(&one, nanos, turns(nanos));
+    }
 
     for (name, runtime) in [("two worker threads", &two), ("one thread", &one)] {
         println!("\n## Very small steps, {name}");

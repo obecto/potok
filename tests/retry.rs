@@ -2,10 +2,12 @@
 
 mod support;
 
-use std::future::poll_fn;
+use std::future::{poll_fn, ready};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures::future::{BoxFuture, join};
 use futures::stream::{self, TryStreamExt};
 use futures::{FutureExt, StreamExt};
 use potok::prelude::*;
@@ -173,6 +175,91 @@ fn it_works_in_a_function_of_a_stream() {
     assert_eq!(results, [10, 20]);
     let expected = [(0, 1, 1), (1, 1, 2), (1, 2, 1), (2, 2, 2)];
     assert_eq!(*log.lock().unwrap(), expected);
+}
+
+/// Its pauses are over at once. It notes how long they should have been.
+#[derive(Clone, Default)]
+struct Pauses(Arc<Mutex<Vec<Duration>>>);
+
+impl Runtime for Pauses {
+    fn spawn(&self, _: BoxFuture<'static, ()>) {
+        unimplemented!("nothing is started here")
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        self.0.lock().unwrap().push(duration);
+        Box::pin(ready(()))
+    }
+
+    fn now(&self) -> Instant {
+        unimplemented!("nobody asks for the time here")
+    }
+}
+
+/// Also a pause of 0 is one, because the runtime may give way in it.
+#[test]
+fn the_runtime_gets_every_pause_as_it_is() {
+    let pauses = [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        Duration::from_millis(1500),
+        Duration::ZERO,
+        SECOND,
+    ];
+    let runtime = Pauses::default();
+    let call = || ready(Err::<(), _>("busy"));
+    let pause = |_: &_, failed: u32| Some(pauses[failed as usize - 1]);
+    let result = futures::executor::block_on(retry_on(6, call, pause, runtime.clone()));
+    assert_eq!(result, Err("busy"));
+    assert_eq!(*runtime.0.lock().unwrap(), pauses);
+}
+
+/// The calls fail at once and the pauses are over at once, so nothing else makes the task wait. The
+/// call succeeds only after the other future has had its turn.
+#[test]
+fn calls_that_fail_at_once_give_way_to_other_futures() {
+    let runtime = TestRuntime::new(0);
+    let busy = AtomicBool::new(true);
+    let call = || {
+        ready(if busy.load(Ordering::SeqCst) {
+            Err("busy")
+        } else {
+            Ok(0)
+        })
+    };
+    let mut results = stream::repeat(0).pipeline().try_map_async(
+        |_| retry_on(100_000, call, |_, _| Some(Duration::ZERO), runtime.clone()),
+        1,
+    );
+    let other = async { busy.store(false, Ordering::SeqCst) };
+    let (result, ()) = futures::executor::block_on(join(results.try_next(), other));
+    assert_eq!(result.unwrap(), Some(0));
+}
+
+#[test]
+fn calls_that_fail_at_once_can_be_cancelled() {
+    let runtime = TestRuntime::new(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (counter, sleeper) = (calls.clone(), runtime.clone());
+    let results = stream::repeat(0).pipeline().try_map_async(
+        move |_| {
+            let counter = counter.clone();
+            let call = move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ready(Err::<i32, _>("busy"))
+            };
+            retry_on(100_000, call, |_, _| Some(Duration::ZERO), sleeper.clone())
+        },
+        1,
+    );
+    let mut results = results.buffer_on(1, runtime.clone());
+    assert!(results.next().now_or_never().is_none(), "it only starts");
+    assert_eq!(runtime.step(), 1, "the task has given way");
+    let before = calls.load(Ordering::SeqCst);
+    assert!((1..1000).contains(&before), "{before} calls in one turn");
+    drop(results);
+    assert_eq!(runtime.settle(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), before);
 }
 
 proptest! {

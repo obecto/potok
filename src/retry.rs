@@ -1,10 +1,12 @@
 //! Repeating an async call that failed.
 
+use std::future::poll_fn;
 use std::time::Duration;
 
 use crate::runtime::Runtime;
 #[cfg(feature = "tokio")]
 use crate::runtime::TokioRuntime;
+use crate::turn::Turn;
 
 /// Repeats an async call until it succeeds, up to `limit` calls in all, also counting the first.
 ///
@@ -70,7 +72,8 @@ use crate::runtime::TokioRuntime;
 ///
 /// # Panics
 ///
-/// If `limit` is 0.
+/// If `limit` is 0. Also when it comes to a pause outside a Tokio runtime, or in one whose timers are not
+/// enabled (`enable_time` or `enable_all` of its builder).
 #[cfg(feature = "tokio")]
 #[track_caller]
 pub fn retry<T, E, C>(
@@ -141,7 +144,10 @@ where
     assert!(limit > 0, "`retry` needs at least one call");
     async move {
         let mut failed = 0;
+        // Calls and pauses can be ready at once, so they do not have to make this task wait.
+        let mut turn = Turn::default();
         loop {
+            poll_fn(|cx| turn.poll_go_on(cx)).await;
             // The failed call and its error are gone before the pause, with everything they hold.
             let result = call().await;
             let duration = match result {

@@ -272,4 +272,13 @@ async fn retry_pauses_on_tokio() {
     let result = potok::retry(5, call, |_, failed| Some(SECOND * failed)).await;
     assert_eq!(result, Ok(3));
     assert_eq!(start.elapsed(), SECOND * 3);
+
+    let mut calls = 0;
+    let call = || {
+        calls += 1;
+        std::future::ready(Err::<(), _>("busy"))
+    };
+    let result = potok::retry(2, call, |_, _| Some(SECOND)).await;
+    assert_eq!(result, Err("busy"));
+    assert_eq!(calls, 2, "the limit counts all calls");
 }

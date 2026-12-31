@@ -172,6 +172,9 @@ fn every_step_passes_the_time_on() {
     assert_eq!(minutes(input().sliding(1)), TO_130);
     assert_eq!(minutes(input().skip(0)), TO_130);
     assert_eq!(minutes(input().skip_while(|_| false)), TO_130);
+    assert_eq!(minutes(input().map(|_| ()).changes()), TO_130);
+    let changes = input().map(|_| ()).group_by(|_| (), 1).changes();
+    assert_eq!(minutes(changes), TO_130);
     assert_eq!(minutes(input().take(2)), TO_130);
     assert_eq!(minutes(input().take_while(|_| true)), TO_130);
     assert_eq!(minutes(input().take_until(nothing())), TO_130);

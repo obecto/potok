@@ -9,7 +9,7 @@ use futures::executor::block_on;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::task::{Context, Poll, noop_waker_ref};
 use potok::prelude::*;
-use potok::{Error, ErrorKind};
+use potok::{Boxed, Error, ErrorKind, Unkeyed};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use support::TestRuntime;
@@ -105,6 +105,20 @@ proptest! {
         prop_assert_eq!(read_with_keys(&runtime, source().filter_map(other)), rest.clone());
         let graph = source().graph(|r| r.filter_map(other));
         prop_assert_eq!(read_with_keys(&runtime, graph), rest);
+
+        let mut last = None;
+        let changes = kept(&all, |x| last.replace(x) != Some(x));
+        prop_assert_eq!(read_with_keys(&runtime, source().changes()), changes.clone());
+        let graph = source().graph(|r| r.changes());
+        prop_assert_eq!(read_with_keys(&runtime, graph), changes);
+
+        // A record that a step before it leaves out does not count as the previous one.
+        let mut last = limit;
+        let changes = kept(&all, |x| x != limit && std::mem::replace(&mut last, x) != x);
+        let chain = source().filter_map(other).changes();
+        prop_assert_eq!(read_with_keys(&runtime, chain), changes.clone());
+        let graph = source().graph(|r| r.filter_map(other).changes());
+        prop_assert_eq!(read_with_keys(&runtime, graph), changes);
 
         let mut before = Vec::new();
         let new = kept(&all, |x| {
@@ -224,6 +238,45 @@ fn a_repeated_record_counts_as_recent() {
     assert_eq!(seen("abaca", 2), "abc");
     assert_eq!(seen("abacab", 2), "abcb");
     assert_eq!(seen("aabba", 1), "aba");
+}
+
+/// A window has its start and end, so only its value can be the same as before.
+#[test]
+fn windows_with_the_same_value_are_different_records() {
+    let windows = || {
+        let numbers = stream::iter([1_u64, 11, 21]).keyed(|x| *x);
+        numbers.window(10).accumulate(0, |count, _| *count += 1)
+    };
+    let ends = windows().changes().map(|w| (w.end, w.value));
+    assert_eq!(collect(ends), [(10, 1), (20, 1), (30, 1)]);
+    assert_eq!(collect(windows().map(|w| w.value).changes()), [1]);
+}
+
+/// The copy of the last record goes with the stream, also when more could still come.
+#[test]
+fn changes_keeps_no_record_after_a_drop() {
+    fn check<K>(changes: impl Fn(Pipeline<Boxed<'static, Unkeyed, Arc<i32>>>) -> K)
+    where
+        K: futures::Stream<Item = Result<Arc<i32>, Error>> + Unpin,
+    {
+        let record = Arc::new(1);
+        let records = vec![record.clone(), record.clone()];
+        let records = stream::iter(records).chain(stream::pending());
+        let mut changes = changes(records.pipeline().boxed());
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(matches!(
+            changes.poll_next_unpin(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(changes.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(Arc::strong_count(&record), 2);
+        drop(changes);
+        assert_eq!(Arc::strong_count(&record), 1);
+    }
+    check(|records| records.changes());
+    check(|records| records.graph(|r| r.changes()));
+    check(|records| records.group_by(|_| (), 1).changes().map(|r| r.1));
+    check(|records| records.graph(|r| r.group_by(|_| (), 1).changes().map(|r| r.1)));
 }
 
 #[test]

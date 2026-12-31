@@ -93,6 +93,11 @@ fn every_operator_is_listed_after_its_inputs() {
     let groups = one().graph(|x| x.group_by(|x| *x, 9).accumulate(0, |sum, x| *sum += x));
     assert_eq!(operators(&groups), ["pipeline", "group_by", "accumulate"]);
 
+    let groups = one().group_by(|x| *x, 9).changes();
+    assert_eq!(operators(&groups), ["pipeline", "group_by", "changes"]);
+    let groups = one().graph(|x| x.group_by(|x| *x, 9).changes());
+    assert_eq!(operators(&groups), ["pipeline", "group_by", "changes"]);
+
     let filtered = || one().filter(|_| true);
     let both = ["pipeline", "filter", "pipeline"];
     assert_eq!(
@@ -108,7 +113,8 @@ fn every_operator_is_listed_after_its_inputs() {
         [&both[..], &["union"]].concat()
     );
     let selected = one().filter_map(Some).skip(0).skip_while(|_| false);
-    let selected = selected.unique(1).take(9).take_while(|_| true);
+    let selected = selected.changes().unique(1).take(9);
+    let selected = selected.take_while(|_| true);
     assert_eq!(
         operators(&selected.take_until(filtered())),
         [
@@ -116,6 +122,7 @@ fn every_operator_is_listed_after_its_inputs() {
             "filter_map",
             "skip",
             "skip_while",
+            "changes",
             "unique",
             "take",
             "take_while",
@@ -195,6 +202,7 @@ fn the_steps_of_a_graph_are_listed() {
             .filter_map(Some)
             .skip(0)
             .skip_while(|_| false)
+            .changes()
             .unique(1)
     });
     assert_eq!(
@@ -213,6 +221,7 @@ fn the_steps_of_a_graph_are_listed() {
             "filter_map",
             "skip",
             "skip_while",
+            "changes",
             "unique"
         ]
     );

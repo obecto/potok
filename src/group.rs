@@ -13,6 +13,7 @@ use crate::chunks::{keep_later, push_last};
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::{Fused, Pipeline};
+use crate::select::keep_change;
 use crate::time::{Time, exactly_later_or_never};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps, came_to};
@@ -157,6 +158,35 @@ where
                 Some(state.clone())
             },
             step: Step::here("accumulate"),
+        })
+    }
+
+    /// Like [`Pipeline::changes`], with each group compared on its own.
+    ///
+    /// A group that ended by [`idle`](Self::idle) starts anew, so its next record always goes on.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let doors = [("front", "open"), ("back", "open"), ("front", "open"), ("back", "shut")];
+    /// let doors = futures::stream::iter(doors).pipeline();
+    /// let changes = doors.group_by(|d| d.0, 100).changes().map(|(_, door)| door);
+    /// let changes: Vec<_> = changes.try_collect().await?;
+    /// assert_eq!(changes, [("front", "open"), ("back", "open"), ("back", "shut")]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn changes(self) -> Pipeline<impl Source<Key = K, Record = (G, T)>>
+    where
+        T: PartialEq + Clone,
+    {
+        self.each(Running {
+            start: || None,
+            add: keep_change,
+            step: Step::here("changes"),
         })
     }
 

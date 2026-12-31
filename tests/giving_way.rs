@@ -91,6 +91,9 @@ fn a_step_that_leaves_out_every_record() {
         gives_way("skip_while", source.pipeline().skip_while(|_| true), &taken);
 
         let (source, taken) = endless(|_| 1);
+        gives_way("changes", source.pipeline().changes().skip(1), &taken);
+
+        let (source, taken) = endless(|_| 1);
         let known = stream::iter([1]).chain(source).pipeline();
         gives_way("unique", known.unique(1).skip(1), &taken);
 

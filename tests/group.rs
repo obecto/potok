@@ -80,6 +80,25 @@ fn last_of_states(states: Vec<Item<Out<Vec<Record>>>>, size: usize) -> Vec<Item<
     states.into_iter().filter_map(last).collect()
 }
 
+/// One of a few values, so that a group often has the same one again.
+fn value(record: &Record) -> u8 {
+    record.0 % 3
+}
+
+/// What `changes` gives for these values where `accumulate` gives all records.
+fn changes_of_states(states: Vec<Item<Out<Vec<Record>>>>) -> Vec<Item<Out<u8>>> {
+    let change = |item: Item<Out<Vec<Record>>>| match item {
+        Item::Record((time, (group, all))) => {
+            let mut values = all.iter().rev().map(value);
+            let last = values.next().unwrap();
+            (values.next() != Some(last)).then_some(Item::Record((time, (group, last))))
+        }
+        Item::Complete(time) => Some(Item::Complete(time)),
+        Item::Failed(name, time) => Some(Item::Failed(name, time)),
+    };
+    states.into_iter().filter_map(change).collect()
+}
+
 /// Goes through all groups for every item. The input came to its `last` time.
 fn expected_chunks(
     items: &[Item],
@@ -319,7 +338,12 @@ proptest! {
         let all = source().accumulate(Vec::new(), |all, record| all.push(record));
         prop_assert_eq!(read_with_keys(&rt, all), expected.clone());
         let last = source().sliding(size);
-        prop_assert_eq!(read_with_keys(&rt, last), last_of_states(expected, size));
+        prop_assert_eq!(read_with_keys(&rt, last), last_of_states(expected.clone(), size));
+
+        let values = start(&rt, &input, &delays).map(|r| (groups[r.2], value(&r)));
+        let changes = with_idle!(values.group_by(|r| r.0, 4), idle).changes();
+        let changes = changes.map(|(group, (_, value))| (group, value));
+        prop_assert_eq!(read_with_keys(&rt, changes), changes_of_states(expected));
     }
 
     #[test]
@@ -340,8 +364,14 @@ proptest! {
         });
         prop_assert_eq!(read_with_keys(&rt, all), expected.clone());
         let last = start(&rt, &input, &delays);
-        let last = last.graph(|r| r.group_by(move |r| groups[r.2], 4).sliding(size));
-        prop_assert_eq!(read_with_keys(&rt, last), last_of_states(expected, size));
+        let names = groups.clone();
+        let last = last.graph(|r| r.group_by(move |r| names[r.2], 4).sliding(size));
+        prop_assert_eq!(read_with_keys(&rt, last), last_of_states(expected.clone(), size));
+
+        let values = start(&rt, &input, &delays).map(|r| (groups[r.2], value(&r)));
+        let changes = values.graph(|r| r.group_by(|r| r.0, 4).changes());
+        let changes = changes.map(|(group, (_, value))| (group, value));
+        prop_assert_eq!(read_with_keys(&rt, changes), changes_of_states(expected));
     }
 
     #[test]

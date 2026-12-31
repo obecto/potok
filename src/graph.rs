@@ -13,7 +13,7 @@ use crate::combine::Latest;
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
-use crate::select::{after, from_the_first_other, not_among_the_last};
+use crate::select::{after, from_the_first_other, keep_change, not_among_the_last};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
 
@@ -203,6 +203,19 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
         let mut keep = from_the_first_other(f);
         self.step(Step::here("skip_while"), move |value| {
             Ok(value.filter(&mut keep))
+        })
+    }
+
+    /// Leaves out a record that is equal to the previous one, like
+    /// [`Pipeline::changes`](crate::Pipeline::changes).
+    #[track_caller]
+    pub fn changes(self) -> Handle<'g, K, T>
+    where
+        T: PartialEq,
+    {
+        let mut last = None;
+        self.step(Step::here("changes"), move |value| {
+            Ok(value.and_then(|value| keep_change(&mut last, value)))
         })
     }
 
@@ -634,6 +647,15 @@ where
             f(state, value);
             Some(state.clone())
         })
+    }
+
+    /// Like [`Handle::changes`], with each group compared on its own.
+    #[track_caller]
+    pub fn changes(self) -> Handle<'g, K, (G, T)>
+    where
+        T: PartialEq,
+    {
+        self.each(Step::here("changes"), None, keep_change)
     }
 
     /// Like [`Handle::sliding`], with the last records of each group.

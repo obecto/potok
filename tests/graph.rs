@@ -338,6 +338,8 @@ enum Node {
     Skip(usize, usize),
     /// Leaves out what is among the last different ones.
     New(usize, usize),
+    /// Counts how often the value changes.
+    Changes(usize),
     Join(usize, usize),
     Follow(usize, usize),
 }
@@ -352,6 +354,7 @@ fn node() -> impl Strategy<Value = Node> {
         (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Last(at, size)),
         (any::<usize>(), 0_usize..5).prop_map(|(at, count)| Node::Skip(at, count)),
         (any::<usize>(), 1_usize..4).prop_map(|(at, count)| Node::New(at, count)),
+        any::<usize>().prop_map(Node::Changes),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Join(a, b)),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Follow(a, b)),
     ]
@@ -400,6 +403,13 @@ fn build<'g, K: Key>(input: Handle<'g, K, Value>, nodes: &[Node]) -> Handle<'g, 
                 values
                     .combine_latest(at(from))
                     .map(|(x, (_, record))| (x, record))
+            }
+            Node::Changes(from) => {
+                let values = at(from).map(|(x, _)| x % 4).changes();
+                let count = values.accumulate(0, |count, _| *count += 1);
+                count
+                    .combine_latest(at(from))
+                    .map(|(count, (_, record))| (count, record))
             }
             Node::Join(a, b) => at(a)
                 .combine_latest(at(b))
@@ -469,6 +479,12 @@ fn expected(input: &[i64], nodes: &[Node]) -> Vec<(usize, Value)> {
                         sums[count] = x % 4;
                     }
                     (sums[count], r)
+                }),
+                Node::Changes(from) => new[from % count].map(|(x, r)| {
+                    lists[count].push((x, r));
+                    let mut values: Vec<_> = lists[count].iter().map(|(x, _)| x % 4).collect();
+                    values.dedup();
+                    (values.len() as i64, r)
                 }),
                 Node::Join(a, b) | Node::Follow(a, b) => {
                     let (a, b) = (a % count, b % count);

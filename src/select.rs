@@ -156,6 +156,35 @@ where
         })
     }
 
+    /// Leaves out a record that is equal to the previous one.
+    ///
+    /// It compares only the records, not their keys, and the first one always goes on. A
+    /// [`Window`](crate::Window) is a record with its start and end, so take its value with
+    /// `map(|w| w.value)` first if only the value matters.
+    ///
+    /// It keeps a copy of the last record that went on.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let celsius = futures::stream::iter([20.5, 20.5, 21.0, 21.0, 20.5]).pipeline();
+    /// assert_eq!(celsius.changes().try_collect::<Vec<_>>().await?, [20.5, 21.0, 20.5]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn changes(self) -> Pipeline<impl Source<Key = K, Record = T>>
+    where
+        T: PartialEq + Clone,
+    {
+        let mut last = None;
+        self.each(Step::here("changes"), move |_, value| {
+            Ok(keep_change(&mut last, value))
+        })
+    }
+
     /// Leaves out a record that is equal to one of the last `count` different records of the input.
     ///
     /// The records that are left out count too. So one that comes often stays known, and one that comes
@@ -207,6 +236,15 @@ pub(crate) fn from_the_first_other<T>(mut f: impl FnMut(&T) -> bool) -> impl FnM
         found = found || !f(value);
         found
     }
+}
+
+/// Gives the record on if it differs from the last one, and remembers it then.
+pub(crate) fn keep_change<T: PartialEq + Clone>(last: &mut Option<T>, value: T) -> Option<T> {
+    if last.as_ref() == Some(&value) {
+        return None;
+    }
+    *last = Some(value.clone());
+    Some(value)
 }
 
 /// Whether a record is not among the last `count` different ones.

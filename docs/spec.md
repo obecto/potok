@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 23 · 31 December 2026**
+**Draft 24 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -174,6 +174,10 @@ The calls of `map_async` run in the task that reads the pipeline, so they go on 
 | `take_until` | Records until another stream sends something. |
 | `changes` | Leaves out a record that is equal to the previous one. |
 | `unique(n)` | Leaves out a record that is equal to one of the last `n` different records of the input. |
+
+`changes` compares only the records, not their keys. The first record always goes on. A window is a record
+with its start and end, so take its value with `map(|w| w.value)` first if only the value matters. After
+`group_by`, each group is compared on its own, and a group that ended by `idle` starts anew.
 
 `unique` also counts the records that it leaves out. With `unique(2)`, the input `a b a c a` gives `a b c`,
 because the last two different records before the final `a` are `a` and `c`.

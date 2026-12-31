@@ -25,7 +25,8 @@ pub struct Window<K, V> {
     /// What the program keeps of the records.
     pub value: V,
     /// Whether the input came to the end of the window, with a record or a signal for that time or
-    /// later. A record counts even if a step before the window left it out.
+    /// later. A record counts even if a step before the window left it out. The end of another window
+    /// that was cut short does not count, because the input never came to that time.
     pub is_complete: bool,
 }
 

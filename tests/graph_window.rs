@@ -54,15 +54,36 @@ fn without_signals<T>(items: Vec<Item<T>>) -> Vec<Item<T>> {
     items.into_iter().filter(|item| !is_signal(item)).collect()
 }
 
-/// The same records. If the input fails, a graph may have given more of them before that: it knows the
-/// time of a record at once, and a pipeline only when the steps in between let it through.
+/// No record comes twice or too late. `place` is different for each one and goes up.
+fn assert_in_order<T: std::fmt::Debug, P: Ord>(items: &[Item<T>], place: impl Fn(&T) -> P) {
+    let places = items.iter().filter_map(|item| match item {
+        Item::Record(record) => Some(place(record)),
+        _ => None,
+    });
+    assert!(places.is_sorted_by(|a, b| a < b), "{items:?}");
+}
+
+/// The same records, each with a later key than the one before.
 fn assert_same<T: std::fmt::Debug + PartialEq>(
+    inside: Vec<Item<(u8, T)>>,
+    outside: Vec<Item<(u8, T)>>,
+    steps: &str,
+) {
+    assert_same_by(inside, outside, |(key, _)| *key, steps);
+}
+
+/// The same records, in the order of `place`. If the input fails, a graph may have given more of them
+/// before that: it knows the time of a record at once, and a pipeline only when the steps in between
+/// let it through.
+fn assert_same_by<T: std::fmt::Debug + PartialEq, P: Ord>(
     inside: Vec<Item<T>>,
     outside: Vec<Item<T>>,
+    place: impl Fn(&T) -> P,
     steps: &str,
 ) {
     let mut inside = without_signals(inside);
     let mut outside = without_signals(outside);
+    assert_in_order(&inside, place);
     if let Some(Item::Failed(..)) = outside.last() {
         assert_eq!(inside.pop(), outside.pop(), "{steps}");
         inside.truncate(outside.len());
@@ -73,8 +94,8 @@ fn assert_same<T: std::fmt::Debug + PartialEq>(
 /// Compares windows after a `concat` whose first input ended in the middle of a window. Returns whether
 /// they are the same.
 ///
-/// If such an end can be anywhere up to the key of that window, a graph may say that a window is not
-/// complete although a chain says that it is, and an empty one may be missing.
+/// Where `can_differ` allows it, a graph may say that a window with records is not complete although a
+/// chain says that it is, and an empty one may be missing.
 fn assert_same_windows<T: std::fmt::Debug + PartialEq + Clone>(
     inside: Vec<Item<Window<u8, Vec<T>>>>,
     outside: Vec<Item<Window<u8, Vec<T>>>>,
@@ -93,7 +114,9 @@ fn assert_same_windows<T: std::fmt::Debug + PartialEq + Clone>(
         };
         let can_differ = can_differ(window.end) && window.is_complete;
         match same {
-            Some(Item::Record(inside)) if can_differ && !inside.is_complete => {
+            Some(Item::Record(inside))
+                if can_differ && !inside.is_complete && !window.value.is_empty() =>
+            {
                 allowed.push(window.clone());
                 window.is_complete = false;
             }
@@ -105,7 +128,8 @@ fn assert_same_windows<T: std::fmt::Debug + PartialEq + Clone>(
         }
         true
     });
-    assert_same(inside, outside, "with the allowed differences");
+    let differences = "with the allowed differences";
+    assert_same_by(inside, outside, |window| window.end, differences);
     allowed.is_empty()
 }
 
@@ -308,9 +332,10 @@ proptest! {
 
         let outside = windows!(source(), shape, boxed).map(|w| w.value).flatten();
         let inside = source().graph(|r| windows!(r, shape).map(|w| w.value).flatten());
-        assert_same(
+        assert_same_by(
             read_with_keys(&runtime, inside),
             read_with_keys(&runtime, outside),
+            |(end, record)| (*end, record.2),
             "before a flatten",
         );
 
@@ -384,6 +409,7 @@ proptest! {
         });
         let inside = without_signals(read_with_keys(&runtime, inside));
         if let Some(Item::Failed(..)) = outside.last() {
+            assert_in_order(&inside, |(key, _)| *key);
             prop_assert_eq!(inside.last(), outside.last());
             let same = inside.len().min(outside.len()) - 1;
             prop_assert_eq!(&inside[..same], &outside[..same]);
@@ -451,15 +477,15 @@ proptest! {
         if is_same {
             let outside = windows!(in_chain(), shape, boxed).chunks(size);
             let inside = source().graph(|r| windows!(before.step(r), shape).chunks(size));
-            let mut inside = read_with_keys(&runtime, inside);
-            let outside = read_with_keys(&runtime, outside);
-            let last = |items: &[Item<_>]| items.iter().rposition(|x| matches!(x, Item::Record(_)));
-            // The last chunk can be later in a graph if a step before it left records out.
-            if let (Before::Filter(_), Some(a), Some(b)) = (before, last(&inside), last(&outside)) {
-                if let (Item::Record((inside, _)), Item::Record((outside, _))) = (&mut inside[a], &outside[b]) {
-                    prop_assert!(*inside >= *outside);
-                    *inside = *outside;
-                }
+            let mut inside = without_signals(read_with_keys(&runtime, inside));
+            let outside = without_signals(read_with_keys(&runtime, outside));
+            // The last chunk can be later in a graph if a step before it left records out. After an
+            // error there is none.
+            if let (Before::Filter(_), Some(Item::Record((inside, _))), Some(Item::Record((outside, _)))) =
+                (before, inside.last_mut(), outside.last())
+            {
+                prop_assert!(*inside >= *outside);
+                *inside = *outside;
             }
             assert_same(inside, outside, "a chunk after the windows");
         }
@@ -621,6 +647,14 @@ fn a_newer_signal_replaces_the_one_that_waits() {
     assert_eq!(pairs(&one_more), [&expected[..], &[last]].concat());
 }
 
+/// Nothing can add to the chunk any more, so it goes on first, although the signal is for an earlier time.
+#[test]
+fn a_signal_that_waited_until_the_end_comes_after_the_chunk() {
+    let input = events(&[Event::Record(25, 25), Event::CompleteTo(10)]);
+    let expected = [Event::Record(25, vec![25]), Event::CompleteTo(10)];
+    assert_eq!(read_events(input.graph(|r| r.chunks(2))), expected);
+}
+
 /// The chunk holds the signal back until the end of the input, and the long window is cut short then.
 /// The next stream does not say again that the time came to 20, or that it came to 130.
 #[test]
@@ -647,13 +681,14 @@ fn a_signal_that_waited_until_the_end_comes_before_the_windows_after_it() {
 /// The windows of 60, and the ends of every two of them.
 type Ends = (Vec<(u64, Vec<u64>, bool)>, Vec<Vec<u64>>);
 
-/// The windows of these records and two more, and the chunks of a step after them, in a chain and in a
-/// graph. The first of the two comes from a window that ends at 130, but its input came only to 11.
+/// The windows of the records of a `concat`, and the chunks of a step after them, in a chain and in a
+/// graph. The record between `first` and `last` is the end of a window that was cut short: it ends at
+/// `end`, but its input came only to `came`.
 macro_rules! after_a_concat {
-    ($first:expr, $($step:tt)+) => {{
+    ([$first:expr, $came:expr => $end:expr, $last:expr], $($step:tt)+) => {{
         let source = || {
-            let cut_short = numbers(&[11]).window(130).records(1).map(|w| w.end);
-            numbers($first).concat(cut_short).concat(numbers(&[150]))
+            let cut_short = numbers(&[$came]).window($end).records(1).map(|w| w.end);
+            numbers($first).concat(cut_short).concat(numbers(&[$last]))
         };
         fn step<'g>(r: Handle<'g, u64, u64>) -> Handle<'g, u64, Window<u64, Vec<u64>>> {
             r.$($step)+.window(60).with_empty().records(4)
@@ -675,7 +710,7 @@ macro_rules! after_a_concat {
 
 #[test]
 fn a_record_that_is_left_out_after_a_concat_ends_the_windows_before_it() {
-    let (chain, graph) = after_a_concat!(&[10], filter(|x| *x != 130));
+    let (chain, graph) = after_a_concat!([&[10], 11 => 130, 150], filter(|x| *x != 130));
     let windows = vec![
         (60, vec![10], true),
         (120, vec![], true),
@@ -688,7 +723,7 @@ fn a_record_that_is_left_out_after_a_concat_ends_the_windows_before_it() {
 
 #[test]
 fn a_record_that_a_chunk_keeps_after_a_concat_ends_the_windows_before_it() {
-    let (chain, graph) = after_a_concat!(&[5, 10], chunks(2).map(|pair| pair[1]));
+    let (chain, graph) = after_a_concat!([&[5, 10], 11 => 130, 150], chunks(2).map(|pair| pair[1]));
     let windows = vec![
         (60, vec![10], true),
         (120, vec![], true),
@@ -697,6 +732,60 @@ fn a_record_that_a_chunk_keeps_after_a_concat_ends_the_windows_before_it() {
     assert_eq!(chain, (windows, vec![vec![60, 120], vec![180]]));
     let windows = vec![(60, vec![10], false), (180, vec![150], false)];
     assert_eq!(graph, (windows, vec![vec![60, 180]]));
+}
+
+#[test]
+fn a_record_that_a_window_keeps_after_a_concat_ends_the_windows_before_it() {
+    let (chain, graph) =
+        after_a_concat!([&[10], 11 => 130, 150], window(100).records(4).map(|w| w.end));
+    let chunks = vec![vec![120, 240]];
+    let windows = vec![(120, vec![100], true), (240, vec![200], false)];
+    assert_eq!(chain, (windows, chunks.clone()));
+    let windows = vec![(120, vec![100], false), (240, vec![200], false)];
+    assert_eq!(graph, (windows, chunks));
+}
+
+/// The second input came to 125, so only the empty window after that is missing.
+#[test]
+fn windows_that_the_input_came_to_after_a_concat_are_the_same() {
+    let (chain, graph) = after_a_concat!([&[10], 125 => 190, 210], filter(|x| *x != 190));
+    let windows = vec![
+        (60, vec![10], true),
+        (120, vec![], true),
+        (180, vec![], true),
+        (240, vec![210], false),
+    ];
+    assert_eq!(
+        chain,
+        (windows.clone(), vec![vec![60, 120], vec![180, 240]])
+    );
+    let windows = [&windows[..2], &windows[3..]].concat();
+    assert_eq!(graph, (windows, vec![vec![60, 120], vec![240]]));
+}
+
+/// The next input of the `concat` comes to the end of the window that holds 130.
+#[test]
+fn a_window_over_one_that_was_cut_short_can_be_complete_after_a_concat() {
+    let input = || {
+        let cut_short = numbers(&[11]).window(130).records(9).map(|w| w.end);
+        cut_short.concat(numbers(&[400]))
+    };
+    let window = |start, value, is_complete| {
+        let end = start + 60;
+        Event::Record(
+            end,
+            Window {
+                start,
+                end,
+                value,
+                is_complete,
+            },
+        )
+    };
+    let expected = [window(120, vec![130], true), window(360, vec![400], false)];
+    assert_eq!(read_events(input().window(60).records(9)), expected);
+    let graph = input().graph(|r| r.window(60).records(9));
+    assert_eq!(read_events(graph), expected);
 }
 
 /// The input never came to the end of the long window, so there are no empty windows up to it.

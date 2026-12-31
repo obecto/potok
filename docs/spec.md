@@ -217,7 +217,8 @@ let totals = payments
   the first record.
 - **A window is complete if the input came to its end** ([section 5](#how-far-the-input-came)). Windows that the
   end of the input cut short are not complete. They still have their end as their key, although that time never
-  came. A window over such windows is therefore not complete either, and that time brings no empty windows.
+  came. A window over such windows is therefore not complete either, unless a later input of a `concat` comes
+  to its end. Empty windows come only up to the point that the input did reach, not up to such an end.
 - **A window includes its start but not its end.** A record exactly on the border belongs to the later one.
   Windows start at multiples of the length, or of the step with `every`, counted from the zero of the time
   type. For `SystemTime` that is the Unix epoch. The step cannot be longer than the length, because records
@@ -396,9 +397,10 @@ one that ends at 30 goes on alone right after its end, so the window that ends a
 **A `CompleteTo` that comes while any chunk in the graph is filling** waits for the next record that the graph
 receives. Until then, windows still end up to its time, in all branches together, but only as long as every
 chunk that is filling can still get something from a window before it. Otherwise, that chunk would come too
-late if the input ended now. If the input ends first, the signal takes its place by time: after the results up
-to its time, such as an unfinished chunk, and before the later ones, such as the windows that end after it. If
-an error comes first, the signal is not sent.
+late if the input ended now. If the input ends first, the chunks that nothing can add to any more go on first,
+even if the signal is for an earlier time. Then come the windows that end up to the time of the signal, with
+the results that follow from them, then the signal, and then the later windows. If an error comes first, the
+signal is not sent.
 
 **The last chunk can have a later key than in a chain.** A chunk that was still filling when the input ended
 has the key of the last record that the graph received, or of the last window that ended if that is later. In
@@ -408,11 +410,12 @@ left out what came after that record. The chunk can then also belong to a later 
 **After a `concat`, a window can be marked as not complete although a chain has it as complete.** If an
 earlier input of the `concat` ended in the middle of a window or session, its result has a key that this input
 did not reach. When a graph receives such a record, it first ends all windows up to that key, because another
-branch may give a result for it at once. They are marked as not complete, and `with_empty` adds no empty ones
-there. In a chain, a step before the window can leave the record out or keep it for later. The window then
-ends with a later record, which can show that the input did come that far. The windows that both give hold the
-same records. Steps after them, such as `chunks`, work with the windows they get, so an empty one that is
-missing changes their results too.
+branch may give a result for it at once. Those that end after the point to which the input had come
+([section 5](#how-far-the-input-came)) are marked as not complete, and `with_empty` adds no empty ones among
+them. The windows that end up to that point are the same as in a chain. In a chain, a step before the window
+can leave the record out or keep it for later. The window then ends with a later record, which can show that
+the input did come that far. The windows that both give hold the same records. Steps after them, such as
+`chunks`, work with the windows they get, so an empty one that is missing changes their results too.
 
 ## 5. Time
 
@@ -621,7 +624,7 @@ An operator is finished when it passes the checks that apply to it.
 | Branches in a graph | No mixed values. |
 | The same steps in a chain and in a graph | They give the same records with the same keys, also beside other branches. The only exceptions are the ones that [section 4](#inside-a-graph) describes: the last chunk, windows after a `concat` whose earlier input ended in the middle of a window, and the number of results before an error of the input. |
 | A record that goes back in time | The error names the input and both keys. |
-| Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. |
+| Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. The only exception is after a `concat` whose earlier input ended in the middle of a window: if the result of that window is left out, it no longer ends the windows before it early. They can then be complete, and `with_empty` can add empty ones. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |

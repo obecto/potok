@@ -59,6 +59,7 @@ fn every_operator_is_listed_after_its_inputs() {
         .sliding(2)
         .map(|last| last[0])
         .buffer_on(1, rt.clone())
+        .live_buffer_on(1, SECOND, rt.clone())
         .keyed(|x| *x)
         .named("numbers")
         .boxed();
@@ -79,6 +80,7 @@ fn every_operator_is_listed_after_its_inputs() {
             "sliding",
             "map",
             "buffer",
+            "live_buffer",
             "keyed"
         ]
     );

@@ -41,6 +41,10 @@ pub enum ErrorKind {
     TooLate,
     /// A step has to hold more records than its capacity. Waiting would never free any room.
     CapacityReached,
+    /// A record or a signal had to wait longer for room than its
+    /// [`live_buffer`](crate::Pipeline::live_buffer_on) allows. It does not come out, and neither does
+    /// anything after it.
+    WaitedTooLong,
     /// The type of the key has no room for the [`window`](crate::Pipeline::window) or
     /// [`session`](crate::Pipeline::session) of a record, or is too coarse for its length or for the
     /// distance of [`idle`](crate::Groups::idle).
@@ -241,6 +245,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "{step}: the capacity is reached and there is no room for the record with key {key}"
+                )
+            }
+            ErrorKind::WaitedTooLong => {
+                write!(
+                    f,
+                    "{step}: the item with key {key} waited too long for room"
                 )
             }
             ErrorKind::TimeOutOfRange => {

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::stream::{self, TryStreamExt};
@@ -19,6 +20,9 @@ use potok::prelude::*;
 use potok::{Boxed, Source, Unkeyed};
 use proptest::prelude::*;
 use support::TestRuntime;
+
+/// Longer than anything here takes.
+const LONG: Duration = Duration::from_secs(1 << 40);
 
 /// The records are their own keys.
 type Stream = Pipeline<Boxed<'static, u64, u64>>;
@@ -119,6 +123,8 @@ type Input = (Vec<(usize, What)>, usize);
 #[derive(Clone, Debug)]
 enum Op {
     Buffer(usize),
+    /// Everybody has time enough here, so it has to give the same as a `Buffer`.
+    LiveBuffer(usize),
     LeaveOut(u64),
     KeepBelow(u64),
     FailAt(u64),
@@ -354,6 +360,10 @@ impl Op {
         let stream = std::mem::replace(&mut chain.stream, no_records());
         match *self {
             Op::Buffer(size) => chain.step(stream.buffer_on(size, runtime.clone()), Model::clone),
+            Op::LiveBuffer(size) => {
+                let stream = stream.live_buffer_on(size, LONG, runtime.clone());
+                chain.step(stream, Model::clone)
+            }
             Op::LeaveOut(rest) => {
                 chain.stream = stream;
                 chain.filter(move |key| key % 4 != rest)
@@ -879,7 +889,8 @@ fn ops() -> impl Strategy<Value = Op> {
         is_kept,
     });
     prop_oneof![
-        4 => (1..5_usize).prop_map(Op::Buffer),
+        3 => (1..5_usize).prop_map(Op::Buffer),
+        2 => (1..5_usize).prop_map(Op::LiveBuffer),
         1 => (0..4_u64).prop_map(Op::LeaveOut),
         3 => (0..60_u64).prop_map(Op::KeepBelow),
         1 => (0..60_u64).prop_map(Op::FailAt),
@@ -909,6 +920,7 @@ fn ops() -> impl Strategy<Value = Op> {
 fn some_ops() -> impl Strategy<Value = Vec<Op>> {
     let ahead = prop_oneof![
         (1..5_usize).prop_map(Op::Buffer),
+        (1..5_usize).prop_map(Op::LiveBuffer),
         (1..5_usize).prop_map(Op::MapAsync),
     ];
     let failure = (

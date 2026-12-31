@@ -31,8 +31,8 @@
 //!
 //! # Features
 //!
-//! - `tokio`: an implementation of [`Runtime`] for Tokio, and `buffer` and `retry`, which use it.
-//!   Without this feature potok does not depend on any runtime.
+//! - `tokio`: an implementation of [`Runtime`] for Tokio, and `buffer`, `live_buffer` and
+//!   `retry`, which use it. Without this feature potok does not depend on any runtime.
 
 mod buffer;
 mod chunks;
@@ -73,7 +73,7 @@ pub use runtime::Runtime;
 pub use runtime::TokioRuntime;
 pub use sort::Sorted;
 pub use time::Time;
-pub use watch::{BufferState, Source, Watch, WatchedStep};
+pub use watch::{BufferState, Source, Watch, WatchedError, WatchedStep};
 pub use window::{Sessions, Window, Windows};
 
 /// The names that most programs need.

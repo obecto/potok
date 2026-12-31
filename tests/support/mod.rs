@@ -248,8 +248,16 @@ impl Runtime for OneTask {
         assert!(before.is_none(), "the pipeline has one task");
     }
 
-    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
-        unimplemented!("nothing sleeps here")
+    /// Wakes nobody: the test moves the clock and polls the task itself.
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        let clock = self.clock.clone();
+        let until = *clock.lock().unwrap() + duration;
+        Box::pin(std::future::poll_fn(move |_| {
+            match *clock.lock().unwrap() >= until {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        }))
     }
 
     fn now(&self) -> Instant {

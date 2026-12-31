@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 26 · 31 December 2026**
+**Draft 27 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -123,7 +123,8 @@ The function may use `?` on any error. An error ends the stream, as described in
 
 - **Data drives the work.** A new record wakes the pipeline and moves forward through it. Nothing checks
   for updates on a timer.
-- **A pipeline starts when it is read** and stops when it is dropped.
+- **A pipeline starts when it is read** and stops when it is dropped. The only exception is `live_buffer`, which
+  starts when it is built, together with the steps before it ([section 7](#live-inputs)).
 - **Reading gives `Result`s.** Each item is a record or the error that ended the stream, so an error
   cannot be mistaken for a normal end. The usual loop is `while let Some(x) = stream.try_next().await?`.
 - **Neighboring synchronous steps run as one.** A record passes through all of them before the next one
@@ -307,6 +308,7 @@ its own key. The next period starts with the first record that is at least `d` l
 | Operator | What it does |
 |---|---|
 | `buffer(n)` ● | Room for `n` records between two steps. |
+| `live_buffer(n, max_wait)` | A buffer for an input that does not wait. It collects from the moment it is built, and ends with an error if a record waits longer than `max_wait` for room ([section 7](#live-inputs)). |
 | `share(n)` | Several independent readers of one stream, each with a buffer of `n`. A reader that joins later sees the records from then on. One that is dropped no longer holds up the others. |
 | `sink` ● | Runs the pipeline and gives each result to a function. |
 
@@ -589,22 +591,26 @@ visible from outside. The program watches it separately.
 
 ### Live inputs
 
-Reading stored data more slowly is harmless. A live source, however, does not slow down. For such an
-input the program says how long it may wait. Such an input always has a buffer. The time counts from the
-moment a record waits because the buffer is full, until there is room for it. A full buffer behind which
-nothing waits does no harm.
+Reading stored data more slowly is harmless. A live source, however, does not slow down. `live_buffer(n, max_wait)`
+gives such an input room for `n` records and says how long one may wait when there is no room. It collects from the
+moment it is built, even if nobody reads yet.
 
-When the limit is passed, reading the input stops with a `BackpressureError` that says where the pipeline is held
-up. Whoever watches the pipeline is told at once, while the buffers are still full. The stream itself first
-gives the records that were already accepted, and then the error. The program decides whether to finish them,
-do less work, reconnect or stop. If the other side closes the connection, the source reports an interruption,
-so the gap is visible.
+The time counts from the moment a record waits because the buffer is full, until there is room for it. A full
+buffer behind which nothing waits does no harm. A signal takes a place and waits like a record. The end of the
+input and its own error may wait for any time, because nothing comes after them.
+
+When a record has waited too long, reading the input stops with an error of the kind `WaitedTooLong`. It names the
+`live_buffer` and the key of the record that found no room, which is where the gap begins. `watch()` shows the error
+at once, while the buffers are still full. The stream itself first gives the records that were already accepted, and
+then the error. The program decides whether to finish them, do less work, reconnect or stop. If the other side
+closes the connection, the source reports an interruption, so the gap is visible.
 
 ### The clock
 
 The computer's clock measures waiting and nothing else: this limit, how long sending has been blocked, and
-the pauses of `retry`. It never decides which records come out or what they contain. It comes from the
-`Runtime`, so a test can control it.
+the pauses of `retry`. It can end a live input with the error above. Apart from that, it never decides which
+records come out, and it never changes what they contain. It comes from the `Runtime`, so a test can control
+it.
 
 ## 8. Errors and endings
 
@@ -681,7 +687,9 @@ An operator is finished when it passes the checks that apply to it.
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |
 | Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All arrive in order. |
 | One slow step or quiet input | It is the one that is named, also in a graph with branches. |
-| A live input over its limit | The watcher gets `BackpressureError` while the buffers are still full. The stream gives the accepted records, then the error. |
+| A live input over its limit | `watch()` shows the error while the buffers are still full. The stream gives the accepted records, then the error with the key of the record that found no room. |
+| A live input within its limit | A full buffer behind which nothing waits, or only the end or an error of the input, does not lead to `WaitedTooLong`, however long it takes. |
+| A live input that nobody reads yet | It collects from the moment it is built. If it is dropped before the first read, its task stops and the source is dropped. |
 | Readers of one `share` that meet again | A pipeline that cannot continue ends with an error. One whose reader is only slow does not. |
 | Another runtime | The core builds without Tokio and passes the same checks with a test runtime. |
 
@@ -704,6 +712,7 @@ An operator is finished when it passes the checks that apply to it.
 | Does an empty period give a window? | Only if the program asks for it. | A long gap would otherwise bring many results that nobody expects. |
 | What limits a window? | A capacity, or a running value instead of records. | A period of time says nothing about how much comes in it. |
 | What happens when a buffer is full? | The sender waits. | Memory stays bounded and data is kept. |
+| What if the source cannot wait? | `live_buffer` ends with an error after a time that the program chooses. | A visible gap is better than records that disappear or memory that grows without a limit. |
 
 The first implementation has confirmed two of these decisions. The `graph` closure is convenient to write: the
 handles can be copied, so branches need no clones or lifetimes. Steps without a buffer between them do

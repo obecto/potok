@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_core::Stream;
 
-use crate::error::Step;
+use crate::error::{ErrorKind, Step};
 use crate::event::{EventResult, Key};
 
 /// The stream inside a [`Pipeline`](crate::Pipeline).
@@ -157,14 +157,16 @@ pub struct WatchedStep {
 pub struct BufferState {
     /// How many items have room.
     pub capacity: usize,
-    /// How many items wait. Signals and the end of the input take a place like a record.
+    /// How many items wait. Signals and the end of the input take a place like a record. The
+    /// [`error`](Self::error) takes none.
     pub filled: usize,
     /// For how long the steps before the buffer have been waiting for room, or `None` if there is
     /// room.
     ///
-    /// They wait before they read the next record, so potok does not know whether there is one. A
-    /// wait that began before the first call of [`watch`](crate::Pipeline::watch) counts from that
-    /// call. The value can be slightly too short, but never too long.
+    /// They wait before they read the next record, so potok does not know whether there is one. Only a
+    /// [`live_buffer`](crate::Pipeline::live_buffer_on) has already read what waits. A wait that began
+    /// before the first call of [`watch`](crate::Pipeline::watch) counts from that call. The value can
+    /// be slightly too short, but never too long.
     pub blocked: Option<Duration>,
     /// The key of the last record that the steps after the buffer have finished with, in its `Debug`
     /// form. `None` if there is no such record yet, or if the stream has no keys.
@@ -172,4 +174,22 @@ pub struct BufferState {
     /// They have finished with a record when they ask for the next one. A step such as `chunks` or
     /// `map_async` can still hold it then.
     pub last_key: Option<String>,
+    /// The error of a [`live_buffer`](crate::Pipeline::live_buffer_on) in which something has waited
+    /// too long for room.
+    ///
+    /// It is here from the moment it happens, even if the reader still has to take the items that were
+    /// accepted before. It stays after the end of the stream, and does not count in
+    /// [`filled`](Self::filled).
+    pub error: Option<WatchedError>,
+}
+
+/// An error that a watcher sees. The stream itself gives the whole [`Error`](crate::Error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WatchedError {
+    /// What went wrong.
+    pub kind: ErrorKind,
+    /// The key of the record or signal that failed, in its `Debug` form. `None` if the stream has no
+    /// keys.
+    pub key: Option<String>,
 }

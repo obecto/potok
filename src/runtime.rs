@@ -30,6 +30,7 @@ pub trait Runtime: Send + Sync + 'static {
 /// Runs the tasks of potok on the Tokio runtime from which the pipeline is read.
 ///
 /// Reading a pipeline outside a Tokio runtime panics once it has a task to start or pauses in `retry`.
+/// `live_buffer` starts its task when it is built, so building it there panics already.
 ///
 /// If a test pauses the clock of Tokio, only code that runs in the context of that runtime sees the
 /// paused time. Call [`Pipeline::watch`](crate::Pipeline::watch) and

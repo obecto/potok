@@ -303,7 +303,7 @@ one, the time of the record. The results before it come out first.
 | **Combine** | `merge`, `union`, `concat`, `join_as_of`, `combine_latest`, `with_latest_from`, `graph` |
 | **Order** | `sort_by_time`, `sort_events`, `on_late` |
 | **Repeat** a failed call | `retry`, `retry_on` |
-| **Run** | `sink`, `buffer`, `buffer_on`, `watch` |
+| **Run** | `sink`, `buffer`, `buffer_on`, `live_buffer`, `live_buffer_on`, `watch` |
 
 The documentation describes them all, most with an example. To read it, run
 `cargo doc --open -p potok` in your program.
@@ -316,7 +316,8 @@ The documentation describes them all, most with an example. To read it, run
 - There are no adapters for particular systems. You bring the stream.
 - Joins and windows need records in the order of their time. `sort_by_time` puts late ones in place, up to
   a limit you choose.
-- A live source that cannot wait needs care: potok has no time limit for a full buffer yet.
+- A live source cannot wait. Give it a `live_buffer`: if a record waits too long for room there, the stream
+  ends with an error instead of losing records unnoticed. Your program then decides how to go on.
 - Inside a `graph` some operators are missing, such as `map_async`, `join_as_of` and sorting. Use them
   before or after it.
 
@@ -328,7 +329,7 @@ These are **not in the code yet**. There is no date for them.
 - Joining records that are close in time: `join_within`
 - Fewer records when there are too many: `debounce`, `throttle` and `sample`
 - The other operators of the specification
-- Going from stored to live data with a ready operator, and time limits for live inputs
+- An example that goes from stored to live data
 - A first release on crates.io, with a guide
 
 Python bindings, and saving the state of a pipeline, may follow if there is a need for them.

@@ -90,7 +90,7 @@ fn dropping_stops_a_task_that_waits_for_room() {
 /// for another, because a source or a step can have side effects.
 #[test]
 fn nothing_is_read_after_the_reader_has_gone() {
-    for capacity in [2, 1000] {
+    for (capacity, is_live) in [(2, false), (1000, false), (2, true), (1000, true)] {
         let task = OneTask::new();
         let reader: Arc<Mutex<Option<Box<dyn Any + Send>>>> = Arc::default();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -101,14 +101,20 @@ fn nothing_is_read_after_the_reader_has_gone() {
                 drop(gone.lock().unwrap().take());
             }
         });
-        let mut numbers = numbers.buffer_on(capacity, task.clone()).boxed();
+        let mut numbers = match is_live {
+            false => numbers.buffer_on(capacity, task.clone()).boxed(),
+            true => numbers
+                .live_buffer_on(capacity, Duration::ZERO, task.clone())
+                .boxed(),
+        };
         assert!(numbers.next().now_or_never().is_none(), "it only starts");
         *reader.lock().unwrap() = Some(Box::new(numbers));
         for _ in 0..3 {
             task.poll(noop_waker_ref());
         }
         assert!(reader.lock().unwrap().is_none(), "`map` dropped it");
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "capacity {capacity}");
+        let calls = calls.load(Ordering::SeqCst);
+        assert_eq!(calls, 2, "capacity {capacity}, live: {is_live}");
     }
 }
 

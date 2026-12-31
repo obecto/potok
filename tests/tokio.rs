@@ -282,3 +282,74 @@ async fn retry_pauses_on_tokio() {
     assert_eq!(result, Err("busy"));
     assert_eq!(calls, 2, "the limit counts all calls");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_live_buffer_uses_the_clock_of_tokio() {
+    const SECOND: Duration = Duration::from_secs(1);
+    let live = || stream::iter(1..).pipeline().live_buffer(2, 5 * SECOND);
+    let mut in_time = live();
+    tokio::time::sleep(4 * SECOND).await;
+    for expected in 1..5 {
+        assert_eq!(in_time.try_next().await.unwrap(), Some(expected));
+    }
+    let mut too_late = live();
+    tokio::time::sleep(6 * SECOND).await;
+    assert_eq!(too_late.try_next().await.unwrap(), Some(1));
+    assert_eq!(too_late.try_next().await.unwrap(), Some(2));
+    let error = too_late.try_next().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WaitedTooLong);
+}
+
+/// It starts when it is built, so it cannot wait for a runtime.
+#[test]
+#[should_panic(expected = "runtime")]
+fn a_live_buffer_is_built_inside_a_runtime() {
+    let _ = stream::iter([1]).pipeline().live_buffer(1, Duration::ZERO);
+}
+
+/// The timers of this runtime are not enabled.
+#[test]
+fn a_live_buffer_that_cannot_wait_ends_with_an_error() {
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(async {
+        let live = |capacity, max_wait| {
+            let numbers = stream::iter([1, 2]).pipeline();
+            numbers.live_buffer(capacity, max_wait)
+        };
+        let short = Duration::from_millis(1);
+        let has_room = live(2, short).try_collect::<Vec<_>>();
+        assert_eq!(has_room.await.unwrap(), [1, 2]);
+        // With no time to wait, no timer is needed.
+        for (max_wait, kind) in [
+            (short, ErrorKind::TaskStopped),
+            (Duration::ZERO, ErrorKind::WaitedTooLong),
+        ] {
+            let mut numbers = live(1, max_wait);
+            // The task fills the buffer and finds no room.
+            tokio::task::yield_now().await;
+            assert_eq!(numbers.try_next().await.unwrap(), Some(1));
+            assert_eq!(numbers.try_next().await.unwrap_err().kind(), kind);
+        }
+    });
+}
+
+/// The reader and the task are on two threads, and there is not always room in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_buffer_loses_nothing_without_an_error() {
+    for run in 0..300 {
+        let live = stream::iter(0..200_u64).keyed(|x| *x);
+        let mut live = live.live_buffer(1 + run % 4, Duration::from_millis(run as u64 % 2));
+        let mut seen = 0;
+        loop {
+            match live.try_next().await {
+                Ok(Some(x)) => assert_eq!(x, seen, "in order"),
+                Ok(None) => break assert_eq!(seen, 200, "the whole input"),
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::WaitedTooLong);
+                    break assert_eq!(error.key().unwrap(), seen.to_string());
+                }
+            }
+            seen += 1;
+        }
+    }
+}

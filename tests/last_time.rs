@@ -577,9 +577,12 @@ fn a_stream_after_one_that_was_cut_short_does_not_change_its_windows() {
     assert_eq!(minutes(cut_short().concat(second())), further);
     // A buffer that has not given anything yet knows no time.
     let runtime = TestRuntime::new(0);
-    let second = second().buffer_on(1, runtime.clone());
-    let input = cut_short().concat(second);
+    let input = cut_short().concat(second().buffer_on(1, runtime.clone()));
     assert_eq!(minutes_with(&runtime, input), further);
+    // A live one can hold everything by then, but it has not given anything either.
+    let live = second().live_buffer_on(9, Duration::ZERO, runtime.clone());
+    runtime.settle();
+    assert_eq!(minutes_with(&runtime, cut_short().concat(live)), further);
 
     // Nothing at 61 closes the first minute, so the second stream does.
     let to_58 = || cut_short().filter(|end| *end < 60);
@@ -777,6 +780,10 @@ fn an_error_that_waits_does_not_take_back_the_time() {
         check(&runtime, buffer(input().try_map(fails).boxed()).boxed());
         // Here the step after the buffer fails.
         check(&runtime, buffer(input().boxed()).try_map(fails).boxed());
+        // The record at 140 finds no room, which also shows that the input came to it.
+        let live = input().live_buffer_on(1, Duration::ZERO, runtime.clone());
+        assert_eq!(runtime.settle(), 0, "it has ended before the first read");
+        check(&runtime, live.boxed());
     }
 }
 

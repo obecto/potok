@@ -2,6 +2,7 @@ use std::any::Any;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use futures_core::Stream;
 use futures_util::{StreamExt, TryStreamExt};
@@ -28,7 +29,8 @@ use crate::watch::{Source, Steps, Watch, at_most, behind};
 /// To read the results, use it as a [`futures::Stream`](Stream) or call [`sink`](Self::sink). Each
 /// item is a `Result`: the first error ends the stream, after all the results before it.
 ///
-/// A pipeline does nothing until it is read, and stops when it is dropped. It lets other tasks run
+/// A pipeline does nothing until it is read, and stops when it is dropped. Only
+/// [`live_buffer`](Self::live_buffer_on) starts when it is built. A pipeline lets other tasks run
 /// now and then, also when its source always has a record ready.
 ///
 /// ```
@@ -772,6 +774,109 @@ where
         T: Send + 'static,
     {
         self.buffer_on(capacity, crate::runtime::TokioRuntime)
+    }
+
+    /// A buffer for an input that does not wait. It ends with an error if a record finds no room for
+    /// longer than `max_wait`.
+    ///
+    /// It has room for `capacity` records. **It collects from the moment it is built**, even if nobody
+    /// reads yet, and the steps before it start with it. Dropping it stops them, also before the first
+    /// read.
+    ///
+    /// The time counts from the moment a record waits because the buffer is full, until there is room
+    /// for it. A `CompleteTo` takes the room of one record and waits like one. The end of the input
+    /// and its own error may wait for any time, because nothing comes after them. With a `max_wait` of
+    /// 0, the first record that finds no room is an error.
+    ///
+    /// The error is of the kind [`WaitedTooLong`](crate::ErrorKind::WaitedTooLong). It has the key of
+    /// the record that found no room, which is where the gap begins. The stream first gives the
+    /// records that were accepted, and then the error. [`watch`](Self::watch) shows it
+    /// [at once](crate::BufferState::error).
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use futures::TryStreamExt;
+    /// use potok::{ErrorKind, prelude::*};
+    ///
+    /// # #[cfg(feature = "tokio")]
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), potok::Error> {
+    /// # let runtime = potok::TokioRuntime;
+    /// let sensor = futures::stream::iter(1..).keyed(|time| *time);
+    /// let mut live = sensor.live_buffer_on(2, Duration::from_secs(5), runtime);
+    ///
+    /// // The program is busy for too long.
+    /// runtime.sleep(Duration::from_secs(60)).await;
+    /// assert_eq!(live.try_next().await?, Some(1));
+    /// assert_eq!(live.try_next().await?, Some(2));
+    /// let error = live.try_next().await.unwrap_err();
+    /// assert_eq!(error.kind(), ErrorKind::WaitedTooLong);
+    /// assert_eq!(error.key(), Some("3"));
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "tokio"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the capacity is 0.
+    #[track_caller]
+    pub fn live_buffer_on(
+        self,
+        capacity: usize,
+        max_wait: Duration,
+        runtime: impl Runtime,
+    ) -> Pipeline<impl Source<Key = K, Record = T>>
+    where
+        S: Send + 'static,
+        T: Send + 'static,
+    {
+        assert!(capacity > 0, "a buffer needs room for at least one record");
+        Pipeline::new(Buffer::live(
+            self.events,
+            capacity,
+            max_wait,
+            runtime,
+            Step::here("live_buffer"),
+        ))
+    }
+
+    /// [`live_buffer_on`](Self::live_buffer_on) the Tokio runtime in which it is built.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), potok::Error> {
+    /// let sensor = futures::stream::iter([20.5, 21.0]).pipeline();
+    /// let live = sensor.live_buffer(1000, Duration::from_secs(5));
+    /// assert_eq!(live.try_collect::<Vec<_>>().await?, [20.5, 21.0]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the capacity is 0, and when it is built outside a Tokio runtime.
+    /// If the timers of that runtime are not enabled, the first wait for room stops the task, and the
+    /// stream ends with [`TaskStopped`](crate::ErrorKind::TaskStopped).
+    #[cfg(feature = "tokio")]
+    #[track_caller]
+    pub fn live_buffer(
+        self,
+        capacity: usize,
+        max_wait: Duration,
+    ) -> Pipeline<impl Source<Key = K, Record = T>>
+    where
+        S: Send + 'static,
+        T: Send + 'static,
+    {
+        self.live_buffer_on(capacity, max_wait, crate::runtime::TokioRuntime)
     }
 
     /// Gives a handle that shows from another task how full the buffers are while the pipeline runs.

@@ -8,7 +8,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use potok::prelude::*;
 use potok::{Source, Time, Window};
 use proptest::prelude::*;
-use support::items::{Item, Record, delays, input, read, read_with_keys, start};
+use support::items::{Item, Record, delays, input, last_time, read, read_with_keys, start};
 use support::{TestRuntime, within_limit};
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +70,78 @@ fn assert_same<T: std::fmt::Debug + PartialEq>(
     assert_eq!(inside, outside, "{steps}");
 }
 
+/// Compares windows after a `concat` whose first input ended in the middle of a window. Returns whether
+/// they are the same.
+///
+/// If such an end can be anywhere up to the key of that window, a graph may say that a window is not
+/// complete although a chain says that it is, and an empty one may be missing.
+fn assert_same_windows<T: std::fmt::Debug + PartialEq + Clone>(
+    inside: Vec<Item<Window<u8, Vec<T>>>>,
+    outside: Vec<Item<Window<u8, Vec<T>>>>,
+    can_differ: impl Fn(u8) -> bool,
+) -> bool {
+    let (inside, mut outside) = (without_signals(inside), without_signals(outside));
+    let mut allowed = Vec::new();
+    let mut left = inside.iter().peekable();
+    outside.retain_mut(|item| {
+        let same = left.next_if(|inside| match (inside, &*item) {
+            (Item::Record(a), Item::Record(b)) => (a.start, a.end) == (b.start, b.end),
+            _ => false,
+        });
+        let Item::Record(window) = item else {
+            return true;
+        };
+        let can_differ = can_differ(window.end) && window.is_complete;
+        match same {
+            Some(Item::Record(inside)) if can_differ && !inside.is_complete => {
+                allowed.push(window.clone());
+                window.is_complete = false;
+            }
+            None if can_differ && window.value.is_empty() => {
+                allowed.push(window.clone());
+                return false;
+            }
+            _ => {}
+        }
+        true
+    });
+    assert_same(inside, outside, "with the allowed differences");
+    allowed.is_empty()
+}
+
+/// A step that can hide a record from the windows after it, or keep it for later.
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    Filter(u8),
+    Chunks(usize),
+}
+
+impl Before {
+    fn step<'g>(self, records: Handle<'g, u8, Record>) -> Handle<'g, u8, Vec<Record>> {
+        match self {
+            Before::Filter(rest) => records.filter(move |r| r.0 % 3 != rest).map(|r| vec![r]),
+            Before::Chunks(size) => records.chunks(size),
+        }
+    }
+}
+
+fn before() -> impl Strategy<Value = Before> {
+    prop_oneof![
+        (0..3_u8).prop_map(Before::Filter),
+        (1..4_usize).prop_map(Before::Chunks)
+    ]
+}
+
+/// The same input, later by this distance.
+fn moved(input: &[Item], distance: u8) -> Vec<Item> {
+    let item = |item: &Item| match item {
+        Item::Record((time, name, position)) => Item::Record((time + distance, *name, *position)),
+        Item::Complete(time) => Item::Complete(time + distance),
+        Item::Failed(name, time) => Item::Failed(*name, time.map(|time| time + distance)),
+    };
+    input.iter().map(item).collect()
+}
+
 fn count<T>(window: Window<u8, Vec<T>>) -> usize {
     window.value.len()
 }
@@ -109,8 +181,86 @@ fn joined(lists: [Vec<Item<Windows>>; 3]) -> Vec<Item<Vec<Windows>>> {
     result
 }
 
+/// A step after which only some of the branches can bring another record: both windows, only the ones
+/// of `main`, or only the input.
+fn meet_in<'g>(
+    meet: i32,
+    input: Handle<'g, u8, Record>,
+    main: Handle<'g, u8, usize>,
+    side: Handle<'g, u8, Vec<usize>>,
+) -> Handle<'g, u8, (usize, usize)> {
+    let side = side.map(|side| side.len());
+    match meet {
+        0 => main.combine_latest(side),
+        1 => main.with_latest_from(side),
+        _ => input.map(|record| record.2).with_latest_from(side),
+    }
+}
+
+/// Puts an older signal directly before some of the signals.
+fn several_signals(input: Vec<Item>, distances: &[Option<u8>]) -> Vec<Item> {
+    let items = input.into_iter().zip(distances.iter().cycle());
+    let items = items.flat_map(|(item, distance)| {
+        let older = match (&item, distance) {
+            (Item::Complete(time), Some(distance)) => Some(time.saturating_sub(*distance)),
+            _ => None,
+        };
+        older.map(Item::Complete).into_iter().chain([item])
+    });
+    items.collect()
+}
+
+/// The signals come in the order of the input. One that waited comes before every record that is later
+/// than all of the input, and the latest one is not lost.
+fn assert_signals<T: std::fmt::Debug>(input: &[Item], result: &[Item<(u8, T)>]) {
+    let signal = |item: &Item| match item {
+        Item::Complete(time) => Some(*time),
+        _ => None,
+    };
+    let mut left = input.iter().filter_map(signal);
+    let (mut complete, mut last) = (None, 0);
+    for item in result {
+        match item {
+            Item::Record((time, _)) => {
+                assert!(*time >= last && Some(*time) > complete, "{result:?}");
+                last = *time;
+            }
+            Item::Complete(time) => {
+                assert!(left.any(|signal| signal == *time), "{result:?}");
+                assert!(last <= last_time(input), "{result:?}");
+                complete = complete.max(Some(*time));
+            }
+            Item::Failed(..) => return,
+        }
+    }
+    assert_eq!(
+        complete,
+        input.iter().filter_map(signal).max(),
+        "{result:?}"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    #[test]
+    fn signals_keep_their_order(
+        input in input('a'), distances in prop::collection::vec(prop::option::of(0..6_u8), 5),
+        delays in delays(), (inner, outer) in (shape(), shape()),
+        (a, b, c) in (1..4_usize, 1..4_usize, 1..4_usize), meet in 0..3, seed: u64,
+    ) {
+        let input = several_signals(input, &distances);
+        let runtime = TestRuntime::new(seed);
+        let source = || start(&runtime, &input, &delays);
+        let one = source().graph(|r| windows!(r, inner).map(count).chunks(a));
+        assert_signals(&input, &read_with_keys(&runtime, one));
+        let many = source().graph(|r| {
+            let side = windows!(r.chunks(a), inner).map(count);
+            let both = meet_in(meet, r, windows!(r, outer).map(count), side.chunks(b));
+            windows!(both, inner).chunks(c)
+        });
+        assert_signals(&input, &read_with_keys(&runtime, many));
+    }
 
     #[test]
     fn windows_are_the_same_as_outside(
@@ -245,21 +395,74 @@ proptest! {
     #[test]
     fn chunks_after_two_branches_have_met(
         input in input('a'), delays in delays(), (a, b, outer) in (shape(), shape(), shape()),
-        sizes in [1..4_usize, 1..4_usize], seed: u64,
+        sizes in [1..4_usize, 1..4_usize], meet in 0..3, seed: u64,
     ) {
         fn both<'g>(
-            r: Handle<'g, u8, Record>, [a, b]: [Shape; 2], size: usize,
+            r: Handle<'g, u8, Record>, [a, b]: [Shape; 2], size: usize, meet: i32,
         ) -> Handle<'g, u8, (usize, usize)> {
             let (a, b) = (windows!(r, a).map(count), windows!(r, b).map(count));
-            a.combine_latest(b.chunks(size).map(|b| b.len()))
+            meet_in(meet, r, a, b.chunks(size))
         }
         let runtime = TestRuntime::new(seed);
         let source = || start(&runtime, &input, &delays);
         let [c, d] = sizes;
-        let outside = source().graph(|r| both(r, [a, b], c)).chunks(d);
+        let outside = source().graph(|r| both(r, [a, b], c, meet)).chunks(d);
         let outside = read_with_keys(&runtime, windows!(outside, outer, boxed));
-        let inside = source().graph(|r| windows!(both(r, [a, b], c).chunks(d), outer));
+        let inside = source().graph(|r| windows!(both(r, [a, b], c, meet).chunks(d), outer));
         assert_same(read_with_keys(&runtime, inside), outside, "a chunk of both");
+    }
+
+    /// The first input of the `concat` can end in the middle of a window. This is the only place where
+    /// the windows may differ, and only in what `assert_same_windows` allows.
+    #[test]
+    fn windows_after_a_concat(
+        (first, second) in (input('a'), input('b')), later in 0..8_u8, delays in delays(),
+        (cut, shape) in (shape(), shape()), before in before(), size in 1..4_usize, seed: u64,
+    ) {
+        let runtime = TestRuntime::new(seed);
+        let windows = || windows!(start(&runtime, &first, &delays), cut, boxed);
+        let ends = read(&runtime, windows(), |w| w.end);
+        let ends = ends.iter().filter_map(|item| match item {
+            Item::Record(window) => Some(window.end),
+            _ => None,
+        });
+        let came = last_time(&first);
+        let last = ends.max().unwrap_or(0).max(came);
+        // Most of the time, the second input goes on after the last window.
+        let second = moved(&second, (last + later).saturating_sub(5));
+        let source = || {
+            let windows = windows().map(|w| (w.end, 'w', w.value.len()));
+            windows.concat(start(&runtime, &second, &delays)).named("c")
+        };
+
+        let in_chain = || match before {
+            Before::Filter(rest) => source().filter(move |r| r.0 % 3 != rest).map(|r| vec![r]).boxed(),
+            Before::Chunks(size) => source().chunks(size).boxed(),
+        };
+        let outside = windows!(in_chain(), shape, boxed);
+        let inside = source().graph(|r| windows!(before.step(r), shape));
+        let is_same = assert_same_windows(
+            read(&runtime, inside, |w| w.end),
+            read(&runtime, outside, |w| w.end),
+            |end| came < end && end <= last,
+        );
+
+        // A step after them gets the same windows then.
+        if is_same {
+            let outside = windows!(in_chain(), shape, boxed).chunks(size);
+            let inside = source().graph(|r| windows!(before.step(r), shape).chunks(size));
+            let mut inside = read_with_keys(&runtime, inside);
+            let outside = read_with_keys(&runtime, outside);
+            let last = |items: &[Item<_>]| items.iter().rposition(|x| matches!(x, Item::Record(_)));
+            // The last chunk can be later in a graph if a step before it left records out.
+            if let (Before::Filter(_), Some(a), Some(b)) = (before, last(&inside), last(&outside)) {
+                if let (Item::Record((inside, _)), Item::Record((outside, _))) = (&mut inside[a], &outside[b]) {
+                    prop_assert!(*inside >= *outside);
+                    *inside = *outside;
+                }
+            }
+            assert_same(inside, outside, "a chunk after the windows");
+        }
     }
 
     #[test]
@@ -373,6 +576,127 @@ fn a_signal_that_waited_comes_between_the_windows() {
         window(50),
     ];
     assert_eq!(ends, expected);
+}
+
+fn numbers(times: &[u64]) -> Pipeline<impl Source<Key = u64, Record = u64> + use<>> {
+    stream::iter(times.to_vec()).keyed(|x| *x)
+}
+
+fn events(events: &[Event<u64, u64>]) -> Pipeline<impl Source<Key = u64, Record = u64> + use<>> {
+    potok::from_events(stream::iter(events.to_vec()))
+}
+
+fn read_events<T>(pipeline: Pipeline<impl Source<Key = u64, Record = T>>) -> Vec<Event<u64, T>> {
+    let events = pipeline.into_events().try_collect();
+    TestRuntime::new(0).run(events).unwrap()
+}
+
+/// The window that ends at 30 is only on the side, so nothing can add to the chunk after the last
+/// record. In a chain, the chunk comes then too.
+#[test]
+fn a_chunk_does_not_wait_for_a_window_on_the_side() {
+    let last = numbers(&[5, 15, 25]).graph(|r| {
+        let ends = r.window(10).records(9).map(|w| w.end);
+        let pairs = r.with_latest_from(ends).chunks(3);
+        let long = r.window(30).records(9).map(|w| w.end);
+        long.with_latest_from(pairs)
+    });
+    let expected = (30, vec![(15, 10), (25, 20)]);
+    assert_eq!(read_events(last), [Event::Record(30, expected)]);
+}
+
+#[test]
+fn a_newer_signal_replaces_the_one_that_waits() {
+    let start = [Event::Record(5, 5), Event::Record(15, 15)];
+    let signals = [16, 20].map(Event::CompleteTo);
+    let input = [start, signals].concat();
+    let pairs = |input: &[_]| {
+        let pairs = events(input).graph(|r| r.window(10).records(9).map(|w| w.end).chunks(2));
+        read_events(pairs)
+    };
+    let expected = [Event::Record(20, vec![10, 20]), Event::CompleteTo(20)];
+    assert_eq!(pairs(&input), expected);
+    let one_more = [&input[..], &[Event::Record(25, 25)]].concat();
+    let last = Event::Record(30, vec![30]);
+    assert_eq!(pairs(&one_more), [&expected[..], &[last]].concat());
+}
+
+/// The chunk holds the signal back until the end of the input, and the long window is cut short then.
+/// The next stream does not say again that the time came to 20, or that it came to 130.
+#[test]
+fn a_signal_that_waited_until_the_end_comes_before_the_windows_after_it() {
+    fn step<'g>(r: Handle<'g, u64, u64>) -> Handle<'g, u64, u64> {
+        r.chunks(2).window(130).records(1).map(|w| w.end)
+    }
+    let input = || events(&[Event::Record(5, 5), Event::CompleteTo(20)]);
+    let expected = [Event::CompleteTo(20), Event::Record(130, 130)];
+    assert_eq!(read_events(input().graph(step)), expected);
+
+    let chain = input().chunks(2).window(130).records(1).map(|w| w.end);
+    let windows = |inner: Pipeline<potok::Boxed<'static, u64, u64>>| {
+        let all = numbers(&[10]).concat(inner);
+        let all = all.concat(events(&[Event::CompleteTo(40)]));
+        let windows = all.filter(|x| *x < 60).window(60).with_empty().records(4);
+        read_events(windows.map(|w| (w.value, w.is_complete)))
+    };
+    let expected = [Event::CompleteTo(20), Event::Record(60, (vec![10], false))];
+    assert_eq!(windows(chain.boxed()), expected);
+    assert_eq!(windows(input().graph(step).boxed()), expected);
+}
+
+/// The windows of 60, and the ends of every two of them.
+type Ends = (Vec<(u64, Vec<u64>, bool)>, Vec<Vec<u64>>);
+
+/// The windows of these records and two more, and the chunks of a step after them, in a chain and in a
+/// graph. The first of the two comes from a window that ends at 130, but its input came only to 11.
+macro_rules! after_a_concat {
+    ($first:expr, $($step:tt)+) => {{
+        let source = || {
+            let cut_short = numbers(&[11]).window(130).records(1).map(|w| w.end);
+            numbers($first).concat(cut_short).concat(numbers(&[150]))
+        };
+        fn step<'g>(r: Handle<'g, u64, u64>) -> Handle<'g, u64, Window<u64, Vec<u64>>> {
+            r.$($step)+.window(60).with_empty().records(4)
+        }
+        let window = |w: Window<u64, Vec<u64>>| (w.end, w.value, w.is_complete);
+        let chain = || source().$($step)+.window(60).with_empty().records(4);
+        let runtime = TestRuntime::new(0);
+        let chain: Ends = (
+            runtime.run(chain().map(window).try_collect()).unwrap(),
+            runtime.run(chain().map(|w| w.end).chunks(2).try_collect()).unwrap(),
+        );
+        let graph: Ends = (
+            runtime.run(source().graph(step).map(window).try_collect()).unwrap(),
+            runtime.run(source().graph(|r| step(r).map(|w| w.end).chunks(2)).try_collect()).unwrap(),
+        );
+        (chain, graph)
+    }};
+}
+
+#[test]
+fn a_record_that_is_left_out_after_a_concat_ends_the_windows_before_it() {
+    let (chain, graph) = after_a_concat!(&[10], filter(|x| *x != 130));
+    let windows = vec![
+        (60, vec![10], true),
+        (120, vec![], true),
+        (180, vec![150], false),
+    ];
+    assert_eq!(chain, (windows, vec![vec![60, 120], vec![180]]));
+    let windows = vec![(60, vec![10], false), (180, vec![150], false)];
+    assert_eq!(graph, (windows, vec![vec![60, 180]]));
+}
+
+#[test]
+fn a_record_that_a_chunk_keeps_after_a_concat_ends_the_windows_before_it() {
+    let (chain, graph) = after_a_concat!(&[5, 10], chunks(2).map(|pair| pair[1]));
+    let windows = vec![
+        (60, vec![10], true),
+        (120, vec![], true),
+        (180, vec![150], false),
+    ];
+    assert_eq!(chain, (windows, vec![vec![60, 120], vec![180]]));
+    let windows = vec![(60, vec![10], false), (180, vec![150], false)];
+    assert_eq!(graph, (windows, vec![vec![60, 180]]));
 }
 
 /// The input never came to the end of the long window, so there are no empty windows up to it.

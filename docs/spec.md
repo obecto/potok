@@ -378,10 +378,10 @@ Windows that end at the same time come in the same pass, so `combine_latest` giv
 only one of them ends, it is combined with the newest finished window of the other. There is no result before
 each has finished one.
 
-The results are the same as in a chain of the same steps. They can come out earlier, because a graph knows the
-time of every record at once, even if a branch leaves the record out. So if the input fails, a graph may have
-given more finished windows before the error. It may also have given fewer, if a chunk in another branch held
-back a signal.
+The results are the same as in a chain of the same steps, except in the two cases at the end of this section.
+They can come out earlier, because a graph knows the time of every record at once, even if a branch leaves the
+record out. So if the input fails, a graph may have given more finished windows before the error. It may also
+have given fewer, if a chunk in another branch held back a signal.
 
 Steps that give records another place in time or read another stream are not available: `sort_by_time`,
 `join_as_of`, `join_within` and the steps under [Pace](#pace). `group_by` has no `idle`, `chunks`, `window` or
@@ -402,6 +402,15 @@ late if the input ended now.
 has the key of the last record that the graph received, or of the last window that ended if that is later. In
 a chain, it has the key of the last record in it. The two differ if a step before the chunk, such as `filter`,
 left out what came after that record. The chunk can then also belong to a later window.
+
+**After a `concat`, a window can be marked as not complete although a chain has it as complete.** If an
+earlier input of the `concat` ended in the middle of a window or session, its result has a key that this input
+did not reach. When a graph receives such a record, it first ends all windows up to that key, because another
+branch may give a result for it at once. They are marked as not complete, and `with_empty` adds no empty ones
+there. In a chain, a step before the window can leave the record out or keep it for later. The window then
+ends with a later record, which can show that the input did come that far. The windows that both give hold the
+same records. Steps after them, such as `chunks`, work with the windows they get, so an empty one that is
+missing changes their results too.
 
 ## 5. Time
 
@@ -608,7 +617,7 @@ An operator is finished when it passes the checks that apply to it.
 | Example from the documentation | It compiles, runs and gives the result that is shown. |
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
-| The same steps in a chain and in a graph | They give the same records with the same keys, also beside other branches. Only the last chunk can have a later key if a step before it left records out ([section 4](#inside-a-graph)). |
+| The same steps in a chain and in a graph | They give the same records with the same keys, also beside other branches. The only exceptions are the ones that [section 4](#inside-a-graph) describes: the last chunk, windows after a `concat` whose earlier input ended in the middle of a window, and the number of results before an error of the input. |
 | A record that goes back in time | The error names the input and both keys. |
 | Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |

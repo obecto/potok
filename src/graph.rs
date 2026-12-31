@@ -491,9 +491,14 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
         U: Clone + Send + 'static,
     {
         let mut latest = Latest::new();
-        self.join("combine_latest", other, move |left, right| {
+        let both = self.join("combine_latest", other, move |left, right| {
             latest.update(left, right)
-        })
+        });
+        // A new value of the other branch alone gives a result too.
+        let mut program = self.graph.0.borrow_mut();
+        let others = program.before[other.slot].clone();
+        program.before[both.slot].extend(others);
+        both
     }
 
     /// Each record of this branch with the latest value of the other one.
@@ -539,7 +544,8 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
         })
     }
 
-    /// The common form of the steps where two branches meet.
+    /// The common form of the steps where two branches meet. Without more, only this branch can bring a
+    /// new result.
     #[track_caller]
     fn join<U, N, V>(
         self,
@@ -560,8 +566,6 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
         let mut program = self.graph.0.borrow_mut();
         program.slots.add_use::<U>(right);
         let output = program.connect::<T, V>(left);
-        let others = program.before[right].clone();
-        program.before[output].extend(others);
         program.add(Step::here(operator), move |slots| {
             let value = f(slots.take::<T>(left), slots.take::<U>(right));
             slots.put(output, value);
@@ -764,7 +768,7 @@ struct Program<K> {
     /// The next passes after the end of the input, for the unfinished chunks of records, or for those
     /// of the items of a `flatten`.
     passes: VecDeque<Option<usize>>,
-    /// The `chunks` and window steps before each slot.
+    /// The `chunks` and window steps that can bring another record to each slot. Only for building.
     before: Vec<BTreeSet<usize>>,
 }
 
@@ -827,11 +831,11 @@ impl<K: Key> Program<K> {
         Ok(self.slots.slot::<U>(output).value.take())
     }
 
-    /// After the end of the input, which came as far as `last`: prepares the next pass. Returns whether
-    /// there is one.
+    /// After the end of the input, which came as far as `last`: prepares the next pass, but not for a
+    /// window that ends after the signal. Returns whether there is one.
     ///
     /// Windows go on in the order of their ends, and a chunk as soon as nothing can be added to it.
-    fn finish(&mut self, last: Option<&K>) -> bool {
+    fn finish(&mut self, last: Option<&K>, signal: Option<&K>) -> bool {
         self.slots.came = last.cloned();
         self.slots.next_time = None;
         if self.passes.is_empty() && self.slots.has_last_chunk(None) {
@@ -843,7 +847,8 @@ impl<K: Key> Program<K> {
         if self.slots.finish.is_some() {
             return true;
         }
-        let Some(end) = self.slots.first_end(None) else {
+        let end = self.slots.first_end(None);
+        let Some(end) = end.filter(|end| !signal.is_some_and(|signal| end.is_later(signal))) else {
             return false;
         };
         self.slots.time = Some(end);
@@ -885,8 +890,7 @@ struct Keeper<K> {
     /// Whether there are records in that window or in the chunk. An empty window does not come out if
     /// the input does not go on to its end.
     has_records: bool,
-    /// The steps of this kind that are before it. While one of them keeps something, more can come from
-    /// it without another record.
+    /// The steps of this kind that can bring it more without another record, while they keep something.
     feeders: Vec<usize>,
 }
 
@@ -1031,8 +1035,8 @@ pub(crate) struct Graph<S, K, T, U> {
     /// The last item that was read, until a signal and the windows before it have gone on.
     next: Option<Event<K, T>>,
     /// The latest signal that came while a chunk was filling. It goes on before the next record,
-    /// which is later, so its results are later too. At the end of the input it goes on last, and
-    /// after an error not at all.
+    /// which is later, so its results are later too. At the end of the input it goes on before the
+    /// windows that end after it, and after an error not at all.
     signal: Option<K>,
     ended: bool,
     turn: Turn,
@@ -1068,6 +1072,7 @@ where
         let output = build(input).slot;
         let mut program = builder.0.into_inner();
         program.slots.add_use::<U>(output);
+        program.before = Vec::new();
         Self {
             source,
             program,
@@ -1117,17 +1122,20 @@ where
                         this.program.slots.put(0, Some(value));
                     }
                     Some(Event::CompleteTo(key)) => {
-                        if !this.program.slots.is_filling() {
-                            return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
-                        }
+                        // It takes the place of one that waited until now.
                         keep_later(&mut this.signal, key);
+                        let can_go = !this.program.slots.is_filling();
+                        if let Some(signal) = this.signal.take_if(|_| can_go) {
+                            return Poll::Ready(Some(Ok(Event::CompleteTo(signal))));
+                        }
                         ready!(this.turn.poll_go_on(cx));
                         continue;
                     }
                     None => continue,
                 }
             } else if this.ended {
-                if !this.program.finish(this.source.last_time(None)) {
+                let last = this.source.last_time(None);
+                if !this.program.finish(last, this.signal.as_ref()) {
                     let signal = this.signal.take().map(Event::CompleteTo);
                     return Poll::Ready(signal.map(Ok));
                 }

@@ -8,7 +8,7 @@
 
 mod support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
@@ -128,6 +128,7 @@ enum Op {
     JoinAsOf(Option<u64>),
     Chunks(usize),
     ChunksInGraph(usize),
+    ChunksAndWindowsInGraph(usize, u64),
     Windows {
         groups: u64,
         length: u64,
@@ -445,6 +446,15 @@ impl Op {
                 let stream = stream.graph(move |x| x.chunks(size).map(last));
                 chain.step(stream, move |model| chunks(model, size))
             }
+            Op::ChunksAndWindowsInGraph(size, length) => {
+                chain.limit += length;
+                let last = |chunk: Vec<u64>| chunk[chunk.len() - 1];
+                let stream = stream.graph(move |x| {
+                    let windows = x.chunks(size).map(last).window(length).records(999);
+                    windows.map(|w| w.end)
+                });
+                chain.step(stream, move |model| chunks_and_windows(model, size, length))
+            }
             Op::Windows {
                 groups,
                 length,
@@ -542,6 +552,51 @@ fn chunks(model: &Model, size: usize) -> Model {
         // One that is still filling comes only at the end.
         items.extend((count > 0).then(|| record(last, end)));
         items.extend(held.map(signal));
+    }
+    Model { items, ..*model }
+}
+
+/// Both steps in one graph. The windows there see the time of every record at once, also of one that
+/// stays in a chunk.
+fn chunks_and_windows(model: &Model, size: usize, length: u64) -> Model {
+    let mut items = vec![];
+    // The ends of the open windows.
+    let mut open = BTreeSet::new();
+    let end_of = |key| key - key % length + length;
+    let close = |open: &mut BTreeSet<u64>, items: &mut Vec<Item>, up_to, time| {
+        while let Some(end) = open.first().copied().filter(|end| *end <= up_to) {
+            open.remove(&end);
+            items.push(record(end, time));
+        }
+    };
+    // The number of records in the chunk, the last one of them, and the latest signal since then.
+    let (mut count, mut last, mut held) = (0, 0, None);
+    for item in &model.items {
+        let is_record = item.kind == Kind::Record;
+        if !is_record {
+            held = held.max(Some(item.key));
+        }
+        if let Some(key) = held.take_if(|_| is_record || count == 0) {
+            close(&mut open, &mut items, key, item.time);
+            items.push(signal(key));
+        }
+        if is_record {
+            close(&mut open, &mut items, item.key, item.time);
+            (count, last) = (count + 1, item.key);
+            if count == size {
+                open.insert(end_of(last));
+                count = 0;
+            }
+        }
+    }
+    if let End::Of(Some(end)) = model.end {
+        // The last chunk goes on first, and it gives no result itself.
+        open.extend((count > 0).then(|| end_of(last)));
+        if let Some(key) = held {
+            close(&mut open, &mut items, key, end);
+            items.push(signal(key));
+        }
+        close(&mut open, &mut items, u64::MAX, end);
     }
     Model { items, ..*model }
 }
@@ -809,6 +864,9 @@ fn ops() -> impl Strategy<Value = Op> {
         1 => prop::option::of(0..40_u64).prop_map(Op::JoinAsOf),
         1 => (1..4_usize).prop_map(Op::Chunks),
         1 => (1..4_usize).prop_map(Op::ChunksInGraph),
+        2 => (1..4_usize, 5..150_u64).prop_map(|(size, length)| {
+            Op::ChunksAndWindowsInGraph(size, length)
+        }),
         2 => windows,
         1 => (1..3_u64, 1..20_u64).prop_map(|(groups, gap)| Op::Sessions { groups, gap }),
         4 => concat,
@@ -817,7 +875,8 @@ fn ops() -> impl Strategy<Value = Op> {
 }
 
 /// One step, or several in a row that seldom meet by chance: a window that ends by a signal from a
-/// buffer, and a step that fails with it while another stream goes on.
+/// buffer, and a step that fails with it while another stream goes on. Or a graph that holds a signal
+/// and cuts a window short when it ends, and another stream after it.
 fn some_ops() -> impl Strategy<Value = Vec<Op>> {
     let failure = (
         1..5_usize,
@@ -841,7 +900,20 @@ fn some_ops() -> impl Strategy<Value = Vec<Op>> {
         };
         vec![Op::Buffer(size), windows, Op::FailAt(time), merge]
     });
-    prop_oneof![4 => ops().prop_map(|op| vec![op]), 1 => failure]
+    let next = (1..4_usize, 5..150_u64, inputs(), cuts());
+    let next = next.prop_map(|(size, length, second, cut)| {
+        let graph = Op::ChunksAndWindowsInGraph(size, length);
+        let is_kept = false;
+        vec![
+            graph,
+            Op::Concat {
+                second,
+                cut,
+                is_kept,
+            },
+        ]
+    });
+    prop_oneof![8 => ops().prop_map(|op| vec![op]), 2 => failure, 1 => next]
 }
 
 /// The chain, merged with a record at 0, then a `filter` that leaves out what is not below the limit.

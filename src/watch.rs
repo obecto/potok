@@ -7,7 +7,6 @@ use futures_core::Stream;
 
 use crate::error::Step;
 use crate::event::{EventResult, Key};
-use crate::last_time::LastTime;
 
 /// The stream inside a [`Pipeline`](crate::Pipeline).
 ///
@@ -38,12 +37,30 @@ pub trait Source:
     #[doc(hidden)]
     fn list(&self, steps: &mut Steps);
 
-    /// How far the input came before it ended. A step passes on what its input says, unless its keys
-    /// are others.
+    /// How far the input had come with the last item that this step gave, or in all once it has
+    /// ended. A record counts even if a step on the way has left it out.
+    ///
+    /// The key of the item can be later than that: the end of a window that was cut short is a time
+    /// that the input never came to. What was read since the item does not count yet, because that
+    /// depends on the speed. So every caller gives the time that it asks about as a `limit`, at most
+    /// the key of the item, and gets nothing later. Only after the end there is none.
+    ///
+    /// A step without times agrees with its items.
     #[doc(hidden)]
-    fn last_time(&self) -> LastTime<Self::Key> {
-        LastTime::unknown()
+    fn last_time<'a>(&'a self, limit: Option<&'a Self::Key>) -> Option<&'a Self::Key> {
+        limit
     }
+}
+
+/// The earlier one of a time and a limit, if there is a limit.
+pub(crate) fn at_most<'a, K: Key>(time: &'a K, limit: Option<&'a K>) -> &'a K {
+    limit.filter(|limit| time.is_later(limit)).unwrap_or(time)
+}
+
+/// Whether the input of this step had come to a time that is not later than its last item.
+pub(crate) fn came_to<S: Source>(source: &S, time: &S::Key) -> bool {
+    let last = source.last_time(Some(time));
+    last.is_some_and(|last| !time.is_later(last))
 }
 
 /// The steps found so far. Its name is not public, so only potok can implement [`Source`].

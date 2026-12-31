@@ -10,11 +10,10 @@ use futures_util::StreamExt;
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult};
 use crate::group::PerGroup;
-use crate::last_time::LastTime;
 use crate::pipeline::{Fused, Pipeline};
 use crate::time::{Time, exactly_later};
 use crate::turn::Turn;
-use crate::watch::{Source, Steps};
+use crate::watch::{Source, Steps, came_to};
 
 /// What a period of time contained. It comes from [`Pipeline::window`] or [`Pipeline::session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +88,6 @@ pub struct Summary<K: Time, T, E, F> {
     /// Set if a record can belong to several windows.
     copy: Option<CopyOf<T>>,
     add: F,
-    last_time: LastTime<K>,
     step: Step,
 }
 
@@ -109,9 +107,7 @@ where
             } if open.windows.is_empty() => {
                 let start = open.next.as_ref()?;
                 // A period whose end does not fit in the type is never over.
-                let end = start.later(length)?;
-                // After the end of the input, the time does not go on to later ones.
-                (!self.last_time.is_before(&end)).then_some((start, end))
+                Some((start, start.later(length)?))
             }
             _ => None,
         }
@@ -121,15 +117,22 @@ where
     ///
     /// This also finds the windows without records, one by one, so that a gap of any length takes no
     /// memory.
-    fn pop_due(&self, open: &mut Open<K, V>, time: &K) -> Result<Option<Window<K, V>>, ErrorKind> {
+    ///
+    /// The time can be the end of another window that was cut short, so `came_to` says whether the
+    /// input came to the end of this one. Windows without records do not come out otherwise.
+    fn pop_due(
+        &self,
+        open: &mut Open<K, V>,
+        time: &K,
+        came_to: impl FnOnce(&K) -> bool,
+    ) -> Result<Option<Window<K, V>>, ErrorKind> {
         if let Some(first) = open.windows.front() {
             if first.end > *time {
                 return Ok(None);
             }
             let window = open.windows.pop_front();
             return Ok(window.map(|window| Window {
-                // The time can be the end of another window that was cut short.
-                is_complete: !self.last_time.is_before(&window.end),
+                is_complete: came_to(&window.end),
                 ..window
             }));
         }
@@ -143,7 +146,7 @@ where
         }
         exactly_later(start, length)?;
         let next = exactly_later(start, step)?;
-        let start = open.next.replace(next);
+        let start = open.next.replace(next).filter(|_| came_to(&end));
         Ok(start.map(|start| Window::new(start, end, (self.empty)())))
     }
 
@@ -239,9 +242,10 @@ where
         &mut self,
         open: &mut Open<K, V>,
         time: &K,
+        came_to: impl FnOnce(&K) -> bool,
         idle: Option<&K>,
     ) -> Result<(Option<Window<K, V>>, bool), ErrorKind> {
-        let window = self.pop_due(open, time)?;
+        let window = self.pop_due(open, time, came_to)?;
         let is_over = match self.shape {
             _ if !open.windows.is_empty() => false,
             Shape::Periods {
@@ -402,8 +406,6 @@ pub trait WindowInput {
     /// What comes out for a window with this value: the window, or its group together with it.
     type Result<V>;
 
-    fn last_time(&self) -> LastTime<Self::Key>;
-
     fn summarize<V, E, F>(
         self,
         summary: Summary<Self::Key, Self::Record, E, F>,
@@ -421,10 +423,6 @@ where
     type Key = K;
     type Record = T;
     type Result<V> = Window<K, V>;
-
-    fn last_time(&self) -> LastTime<K> {
-        Pipeline::last_time(self)
-    }
 
     fn summarize<V, E, F>(
         self,
@@ -620,13 +618,11 @@ where
             step: self.step,
             with_empty: self.with_empty,
         };
-        let last_time = self.input.last_time();
         self.input.summarize(Summary {
             shape,
             empty,
             copy: self.copy,
             add,
-            last_time,
             step: self.place,
         })
     }
@@ -687,13 +683,11 @@ where
         empty: impl Fn() -> A,
         add: impl FnMut(&mut A, T) -> Result<(), ErrorKind>,
     ) -> Pipeline<impl Source<Key = K, Record = I::Result<A>>> {
-        let last_time = self.input.last_time();
         self.input.summarize(Summary {
             shape: Shape::Session { gap: self.gap },
             empty,
             copy: None,
             add,
-            last_time,
             step: self.place,
         })
     }
@@ -745,7 +739,8 @@ where
                 None => this.end.as_ref(),
             };
             if let Some(time) = time {
-                match this.summary.pop_due(&mut this.open, time) {
+                let came_to = |end: &K| came_to(&this.source, end);
+                match this.summary.pop_due(&mut this.open, time, came_to) {
                     Ok(None) => {}
                     Ok(Some(window)) => return Poll::Ready(Some(record(window))),
                     Err(kind) => {
@@ -775,7 +770,7 @@ where
                 Some(Err(error)) => return Poll::Ready(Some(Err(error))),
                 None => {
                     this.ended = true;
-                    this.end = this.summary.last_time.get().flatten();
+                    this.end = this.source.last_time(None).cloned();
                 }
             }
         }
@@ -797,7 +792,7 @@ where
         steps.add(self.summary.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.summary.last_time.clone()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }

@@ -12,11 +12,10 @@ use futures_util::StreamExt;
 use crate::chunks::{keep_later, push_last};
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
-use crate::last_time::LastTime;
 use crate::pipeline::{Fused, Pipeline};
 use crate::time::{Time, exactly_later_or_never};
 use crate::turn::Turn;
-use crate::watch::{Source, Steps};
+use crate::watch::{Source, Steps, came_to};
 use crate::window::{Sessions, Summary, Window, WindowInput, Windows};
 
 /// When a group ends after a record with this key, or `None` if that time does not fit in the type.
@@ -269,7 +268,6 @@ where
     ) -> Pipeline<impl Source<Key = K, Record = (G, P::Output)>> {
         let source = self.input.into_fused();
         Pipeline::new(Grouped {
-            last_time: source.last_time(),
             source,
             group: self.group,
             capacity: self.capacity,
@@ -301,10 +299,6 @@ where
     type Key = K;
     type Record = T;
     type Result<V> = (G, Window<K, V>);
-
-    fn last_time(&self) -> LastTime<K> {
-        self.input.last_time()
-    }
 
     fn summarize<V, E, A>(
         self,
@@ -338,11 +332,13 @@ pub trait PerGroup<K, T> {
     /// ends because it has had none. Another record can only make this later.
     fn due(&self, _: &Self::State, idle: Option<&K>) -> Option<K>;
 
-    /// Called when that time has come. Gives the result, and whether the group is over.
+    /// Called when that time has come. Gives the result, and whether the group is over. `came_to` says
+    /// whether the input came to a time that is not later than this one.
     fn end(
         &mut self,
         state: &mut Self::State,
         time: &K,
+        came_to: impl FnOnce(&K) -> bool,
         idle: Option<&K>,
     ) -> Result<(Option<Self::Output>, bool), ErrorKind>;
 
@@ -391,7 +387,13 @@ where
         idle.cloned()
     }
 
-    fn end(&mut self, _: &mut A, _: &K, _: Option<&K>) -> Result<(Option<U>, bool), ErrorKind> {
+    fn end(
+        &mut self,
+        _: &mut A,
+        _: &K,
+        _: impl FnOnce(&K) -> bool,
+        _: Option<&K>,
+    ) -> Result<(Option<U>, bool), ErrorKind> {
         Ok((None, true))
     }
 
@@ -435,6 +437,7 @@ impl<K: Clone, T> PerGroup<K, T> for Filling {
         &mut self,
         chunk: &mut Vec<T>,
         _: &K,
+        _: impl FnOnce(&K) -> bool,
         _: Option<&K>,
     ) -> Result<(Option<Vec<T>>, bool), ErrorKind> {
         Ok((PerGroup::<K, T>::finish(self, chunk), true))
@@ -497,7 +500,6 @@ struct Group<K, A> {
 /// `group_by` together with the step after it.
 struct Grouped<S, K, T, F, G, P: PerGroup<K, T>> {
     source: Fused<S>,
-    last_time: LastTime<K>,
     group: F,
     capacity: usize,
     idle: Option<IdleEnd<K>>,
@@ -531,6 +533,7 @@ type Output<K, G, U> = Option<Event<K, (G, U)>>;
 
 impl<S, K, T, F, G, P> Grouped<S, K, T, F, G, P>
 where
+    S: Source<Key = K, Record = T>,
     K: Key,
     F: FnMut(&T) -> G,
     G: Eq + Hash + Clone,
@@ -590,9 +593,9 @@ where
         // Otherwise the records since then have moved it to a later time.
         if due.as_ref().is_some_and(|due| !due.is_later(&listed)) {
             self.filling -= usize::from(self.each.is_filling(&group.state));
-            let result = self
-                .each
-                .end(&mut group.state, &listed, group.idle.as_ref());
+            let came_to = |time: &K| came_to(&self.source, time);
+            let (state, idle) = (&mut group.state, group.idle.as_ref());
+            let result = self.each.end(state, &listed, came_to, idle);
             let (value, is_over) =
                 result.map_err(|kind| Error::new(kind, self.each.step()).at_key(time))?;
             output = value.map(|value| {
@@ -715,7 +718,7 @@ where
             match ready!(this.source.poll_next_unpin(cx)) {
                 Some(Ok(event)) => this.next = Some(event),
                 Some(Err(error)) => return Poll::Ready(Some(Err(error))),
-                None => this.end = Some(this.last_time.get().flatten()),
+                None => this.end = Some(this.source.last_time(None).cloned()),
             }
         }
     }
@@ -738,7 +741,7 @@ where
         steps.add(self.each.step());
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.last_time.clone()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }

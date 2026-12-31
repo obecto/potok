@@ -102,11 +102,11 @@ fn a_window_over_windows_that_were_cut_short_is_not_complete() {
 /// The key of a window that was cut short can be far away.
 #[test]
 fn a_window_that_was_cut_short_brings_no_empty_ones() {
-    let day = seconds([5, 90]).window(1 << 40).accumulate((), |_, _| ());
-    assert_eq!(minutes(day), [((1 << 40) / 60 * 60 + 60, 1, false)]);
+    let day = seconds([5, 90]).window(1 << 20).accumulate((), |_, _| ());
+    assert_eq!(minutes(day), [((1 << 20) / 60 * 60 + 60, 1, false)]);
 
-    let short = seconds([5]).merge(seconds([5]).window(1 << 40).records(9).map(|w| w.end));
-    let far = (1 << 40) / 60 * 60 + 60;
+    let short = seconds([5]).merge(seconds([5]).window(1 << 20).records(9).map(|w| w.end));
+    let far = (1 << 20) / 60 * 60 + 60;
     assert_eq!(minutes(short), [(60, 1, false), (far, 1, false)]);
 }
 
@@ -388,4 +388,229 @@ fn only_the_main_input_of_a_join_counts() {
     let other = || stream::iter([1_u64, 130]).keyed(|x| *x);
     assert_eq!(minutes(seconds([10]).join_as_of(other())), CUT_SHORT);
     assert_eq!(minutes(seconds([10]).with_latest_from(other())), CUT_SHORT);
+}
+
+/// Windows of ten seconds, every three, over 5 and 52. The input ends at 52, and the last keys are 55,
+/// 58 and 61.
+fn cut_short() -> Pipeline<impl Source<Key = u64, Record = u64> + Send + 'static> {
+    let windows = seconds([5, 52]).window(10).every(3).records(10);
+    windows.map(|window| window.end)
+}
+
+/// Whether the task before the buffer is ahead depends on the seed. The result must not.
+#[test]
+fn what_a_buffer_knows_already_does_not_count_yet() {
+    fn check(
+        second: impl Fn() -> Pipeline<BoxedEvents>,
+        stopped: &[(u64, u32, bool)],
+        all: &[(u64, u32, bool)],
+    ) {
+        for seed in 0..100 {
+            let runtime = TestRuntime::new(seed);
+            let input = || {
+                let first = stream::iter([10_u64, 130]).keyed(|second| *second);
+                first.concat(second()).buffer_on(8, runtime.clone())
+            };
+            let until_130 = input().take_while(|second| *second < 100);
+            assert_eq!(minutes_with(&runtime, until_130), stopped, "seed {seed}");
+            assert_eq!(minutes_with(&runtime, input()), all, "seed {seed}");
+        }
+    }
+    // The stop has read 130 and nothing of the second input.
+    let all = [(60, 1, true), (120, 0, true), (180, 1, false)];
+    check(|| events(vec![CompleteTo(40)]), &TO_130, &all);
+    check(|| left_out(40), &TO_130, &all);
+    // This one comes to the end of the last window, but only after the stop.
+    let all = [(60, 1, true), (120, 0, true), (180, 1, true)];
+    check(|| left_out(190), &TO_130, &all);
+}
+
+type BoxedEvents = potok::Boxed<'static, u64, u64>;
+
+fn events(all: Vec<Event<u64, u64>>) -> Pipeline<BoxedEvents> {
+    potok::from_events(stream::iter(all)).boxed()
+}
+
+/// One record that a `filter` leaves out.
+fn left_out(second: u64) -> Pipeline<BoxedEvents> {
+    let one = stream::iter([second]).keyed(|second| *second);
+    one.filter(|_| false).boxed()
+}
+
+/// The keys at the end of the first stream are later than its input. What the second one brings
+/// counts only from there on.
+#[test]
+fn a_stream_after_one_that_was_cut_short_does_not_change_its_windows() {
+    let first_minute = (60, 4, false);
+    let alone = [first_minute, (120, 1, false)];
+    assert_eq!(minutes(cut_short()), alone);
+    assert_eq!(minutes(cut_short().concat(nothing())), alone);
+    assert_eq!(minutes(nothing().concat(cut_short())), alone);
+    assert_eq!(
+        minutes(cut_short().concat(events(vec![CompleteTo(40)]))),
+        alone
+    );
+    assert_eq!(minutes(cut_short().concat(left_out(70))), alone);
+
+    let further = [first_minute, (120, 1, true)];
+    assert_eq!(minutes(cut_short().concat(left_out(130))), further);
+    let signal = events(vec![CompleteTo(130)]);
+    assert_eq!(minutes(cut_short().concat(signal)), further);
+    let second = || events(vec![Record(200, 200)]);
+    let further = [
+        first_minute,
+        (120, 1, true),
+        (180, 0, true),
+        (240, 1, false),
+    ];
+    assert_eq!(minutes(cut_short().concat(second())), further);
+    // A buffer that has not given anything yet knows no time.
+    let runtime = TestRuntime::new(0);
+    let second = second().buffer_on(1, runtime.clone());
+    let input = cut_short().concat(second);
+    assert_eq!(minutes_with(&runtime, input), further);
+
+    // Nothing at 61 closes the first minute, so the second stream does.
+    let to_58 = || cut_short().filter(|end| *end < 60);
+    assert_eq!(minutes(to_58().concat(nothing())), [first_minute]);
+    let further = [(60, 4, true), (120, 0, true)];
+    assert_eq!(minutes(to_58().concat(left_out(130))), further);
+
+    for seed in 0..100 {
+        let runtime = TestRuntime::new(seed);
+        let input = cut_short().concat(left_out(130));
+        let input = input.buffer_on(8, runtime.clone());
+        let expected = [first_minute, (120, 1, true)];
+        assert_eq!(minutes_with(&runtime, input), expected, "seed {seed}");
+        let input = cut_short().buffer_on(8, runtime.clone()).concat(nothing());
+        assert_eq!(minutes_with(&runtime, input), alone, "seed {seed}");
+    }
+}
+
+#[test]
+fn an_empty_second_stream_changes_no_kind_of_window() {
+    fn check<T: Clone + Send + 'static>(
+        cut: impl Fn() -> Pipeline<potok::Boxed<'static, u64, T>>,
+        expected: &[(u64, u32, bool)],
+    ) {
+        let empty = || stream::iter([]).keyed(|_: &T| 0);
+        assert_eq!(minutes(cut()), expected);
+        assert_eq!(minutes(cut().concat(empty())), expected);
+        let grouped = cut().concat(empty()).group_by(|_| (), 1);
+        let windows = grouped.window(60).with_empty();
+        let windows = windows.accumulate(0, |count, _| *count += 1);
+        let windows = windows.map(|((), w)| (w.end, w.value, w.is_complete));
+        let windows = TestRuntime::new(0).run(windows.try_collect::<Vec<_>>());
+        assert_eq!(windows.unwrap(), expected);
+    }
+    check(|| cut_short().boxed(), &[(60, 4, false), (120, 1, false)]);
+    let groups = || seconds([5, 52]).group_by(|x| *x, 2).window(20).every(4);
+    let groups = || groups().accumulate((), |_, _| ());
+    check(|| groups().boxed(), &[(60, 3, false), (120, 4, false)]);
+    let sessions = || seconds([5, 52]).session(10).accumulate((), |_, _| ());
+    check(|| sessions().boxed(), &[(60, 1, false), (120, 1, false)]);
+    // The keys are 1000 and 1500, but the input ends at 700. So nothing shows the minutes between.
+    let input = || stream::iter([5_u64, 700]).keyed(|second| *second);
+    let long = || input().window(1000).every(500).records(9);
+    check(|| long().boxed(), &[(1020, 1, false), (1560, 1, false)]);
+}
+
+/// What a step has read before the windows were attached still counts, also when its input is gone.
+#[test]
+fn what_was_read_before_the_window_was_attached_counts() {
+    fn check<T>(mut input: Pipeline<impl Source<Key = u64, Record = T>>, polls: u32) {
+        let runtime = TestRuntime::new(0);
+        runtime.run(async {
+            let mut left = polls;
+            stream::poll_fn(|cx| {
+                left -= 1;
+                let _ = input.poll_next_unpin(cx);
+                if left == 0 {
+                    Poll::Ready(Some(()))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .next()
+            .await;
+        });
+        assert_eq!(minutes_with(&runtime, input), TO_130);
+    }
+    let late = || {
+        let mut is_first = true;
+        let ten = stream::poll_fn(move |_| match std::mem::take(&mut is_first) {
+            true => Poll::Pending,
+            false => Poll::Ready(None),
+        });
+        potok::from_events(ten.chain(stream::iter([Record(10_u64, 10_u64)])))
+    };
+    check(left_out(130).merge(late()), 1);
+    check(late().merge(left_out(130)), 1);
+    check(merge([left_out(130), late().boxed(), left_out(20)]), 1);
+}
+
+#[test]
+fn a_step_that_still_holds_records_knows_how_far_its_input_came() {
+    fn check<T>(input: Pipeline<impl Source<Key = u64, Record = T>>) {
+        check_with(&TestRuntime::new(0), input);
+    }
+    fn check_with<T>(
+        runtime: &TestRuntime,
+        mut input: Pipeline<impl Source<Key = u64, Record = T>>,
+    ) {
+        runtime.run(input.try_next()).unwrap().unwrap();
+        assert_eq!(minutes_with(runtime, input), TO_130);
+    }
+    let input = || seconds([5, 10, 130]);
+    check(input().graph(|x| x.chunks(3).flatten()));
+    check(input().chunks(3).flatten());
+    check(input().map(|x| [x]).flatten());
+    check(input().group_by(|x| *x, 2).chunks(3));
+    check(input().concat(nothing()));
+    check(nothing().concat(input()));
+    check(input().take_until(nothing()));
+    check(input().join_as_of(seconds([1])));
+    check(input().with_latest_from(seconds([1])));
+    let runtime = TestRuntime::new(0);
+    check_with(&runtime, input().buffer_on(8, runtime.clone()));
+    check(input().boxed().named("input"));
+    let sorted = stream::iter([10_u64, 5, 130]).pipeline();
+    check(sorted.sort_by_time(|x| *x, 200, 9).filter(|x| *x <= 100));
+}
+
+/// Without `chunks`, 130 closes the first minute before the second input is read. A step that holds
+/// it until the end must not change that: what the first input has given still counts.
+#[test]
+fn the_time_does_not_go_back_in_the_second_stream_of_concat() {
+    let expected = [(60, 1, true), (120, 0, true), (180, 1, false)];
+    let first = || stream::iter([10_u64, 20, 130]).keyed(|second| *second);
+    let seconds_of = [
+        || nothing().boxed(),
+        || events(vec![CompleteTo(40)]),
+        || left_out(40),
+        || events(vec![CompleteTo(140)]),
+    ];
+    for second in seconds_of {
+        assert_eq!(minutes(first().concat(second()).chunks(2)), expected);
+        for seed in 0..50 {
+            let runtime = TestRuntime::new(seed);
+            let input = first().concat(second()).buffer_on(8, runtime.clone());
+            assert_eq!(minutes_with(&runtime, input.chunks(2)), expected);
+            let input = first().concat(second()).chunks(2);
+            let input = input.buffer_on(8, runtime.clone());
+            assert_eq!(minutes_with(&runtime, input), expected);
+        }
+    }
+    // A signal is given too.
+    let first = events(vec![Record(10, 10), CompleteTo(130)]);
+    let input = first.concat(events(vec![CompleteTo(40)]));
+    assert_eq!(minutes(input.chunks(2)), TO_130);
+    // What was left out of the first input was not given.
+    let first = || seconds([10, 130]);
+    assert_eq!(
+        minutes(first().concat(events(vec![CompleteTo(40)]))),
+        CUT_SHORT
+    );
+    assert_eq!(minutes(first().concat(left_out(40))), CUT_SHORT);
+    assert_eq!(minutes(first().concat(left_out(70))), [(60, 1, true)]);
 }

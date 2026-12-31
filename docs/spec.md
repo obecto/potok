@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 21 · 31 December 2026**
+**Draft 22 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -436,8 +436,9 @@ way has left it out, for example `filter`.
   count. For `take_while`, this includes the record at which it stops. What a `buffer` has read ahead does not
   count, and neither does what an earlier step has left out since. Otherwise the result could depend on speed.
 - **When streams are combined**, `merge` and `join_within` count the input that came furthest. `join_as_of`,
-  `with_latest_from` and `zip_latest` count the main input. `concat` counts the second input, and the first one
-  only if the second ended without any record or signal, also none that was left out.
+  `with_latest_from` and `zip_latest` count the main input. `concat` counts the second input. What the first one
+  has given counts as well, because the second one cannot go back behind it. What was left out of the first one
+  counts only if the second ended without any record or signal, also none that was left out.
 
 ### Order
 

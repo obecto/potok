@@ -8,7 +8,6 @@ use futures_util::stream::{Select, select};
 use crate::chunks::keep_later;
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
-use crate::last_time::{EarlyEnd, LastTime};
 use crate::pipeline::{Fused, Pipeline, Records};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
@@ -168,7 +167,6 @@ pub(crate) struct WithLatestFrom<S, R, K, B> {
     other_open: bool,
     /// The latest time that the main input had without a value of the other one.
     last: Option<K>,
-    early_end: EarlyEnd<K>,
     turn: Turn,
     step: Step,
 }
@@ -180,7 +178,6 @@ where
 {
     pub(crate) fn new(main: Fused<S>, other: Pipeline<R>, step: Step) -> Self {
         Self {
-            early_end: EarlyEnd::new(main.last_time()),
             main,
             other,
             latest: None,
@@ -223,7 +220,7 @@ where
                 }
             }
             if this.latest.is_none() && !this.other_open {
-                this.early_end.end_at(this.last.take());
+                this.main.close_at(this.last.as_ref());
                 return Poll::Ready(None);
             }
             match this.main.poll_next_unpin(cx) {
@@ -266,8 +263,8 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.early_end.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.main.last_time(limit)
     }
 }
 

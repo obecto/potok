@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -12,13 +13,12 @@ use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
 use crate::graph::{Graph, Handle};
 use crate::join::JoinAsOf;
-use crate::last_time::{LastTime, Note};
 use crate::merge::Merge;
 use crate::runtime::Runtime;
 use crate::sort::Sorted;
 use crate::time::Time;
 use crate::turn::{LIMIT, Turn, give_way};
-use crate::watch::{Source, Steps, Watch};
+use crate::watch::{Source, Steps, Watch, at_most};
 
 /// A stream with the operators of potok.
 ///
@@ -148,18 +148,11 @@ impl<S> Pipeline<S> {
         self.events
     }
 
-    pub(crate) fn last_time(&self) -> LastTime<S::Key>
-    where
-        S: Source,
-    {
-        self.events.last_time()
-    }
-
     /// Changes the last step. A pipeline that has already ended has no step left, and stays at its
     /// end.
     pub(crate) fn replace<R>(self, change: impl FnOnce(S) -> R) -> Pipeline<R> {
         Pipeline {
-            events: Fused(self.events.0.map(change)),
+            events: self.events.replace(change),
             turn: self.turn,
         }
     }
@@ -1125,8 +1118,8 @@ impl<K: Key, T> Source for Boxed<'_, K, T> {
         self.0.list(steps);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.0.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.0.last_time(limit)
     }
 }
 
@@ -1134,38 +1127,56 @@ impl<K: Key, T> Source for Boxed<'_, K, T> {
 ///
 /// Every step reads its input through this, so no step has to handle a source that is already
 /// finished, and the tasks of a finished source stop at once.
-pub(crate) struct Fused<S>(Option<S>);
+pub(crate) enum Fused<S> {
+    Open(S),
+    /// What is left of the source: the [last time](Source::last_time) of its input. It is a key of
+    /// the source, but naming that type here would need a bound on every type that holds a source.
+    Ended(Option<Box<dyn Any + Send + Sync>>),
+}
 
 impl<S> Fused<S> {
     pub(crate) fn new(source: S) -> Self {
-        Self(Some(source))
+        Self::Open(source)
     }
 
-    /// Drops the source. The stream has ended then.
-    pub(crate) fn close(&mut self) {
-        self.0 = None;
+    fn replace<R>(self, change: impl FnOnce(S) -> R) -> Fused<R> {
+        match self {
+            Self::Open(source) => Fused::Open(change(source)),
+            Self::Ended(last) => Fused::Ended(last),
+        }
     }
 }
 
-impl<S, E> Stream for Fused<S>
-where
-    S: Stream<Item = Result<E, Error>> + Unpin,
-{
+impl<S: Source> Fused<S> {
+    /// Drops the source. The stream has ended then, although its input may go on. `last` is the
+    /// latest key that has come from it.
+    pub(crate) fn close_at(&mut self, last: Option<&S::Key>) {
+        let last = last.and_then(|last| self.last_time(Some(last)));
+        *self = Self::ended(last.cloned());
+    }
+
+    fn ended(last: Option<S::Key>) -> Self {
+        Self::Ended(last.map(|last| Box::new(last) as _))
+    }
+}
+
+impl<S: Source> Stream for Fused<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(source) = &mut self.0 else {
+        let Self::Open(source) = &mut *self else {
             return Poll::Ready(None);
         };
         // Records go on as they are. Unwrapping and rebuilding them, or keeping the item while the
         // source is dropped, can make the compiler copy every one of them.
         match source.poll_next_unpin(cx) {
             Poll::Ready(None) => {
-                self.close();
+                let last = source.last_time(None).cloned();
+                *self = Self::ended(last);
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
-                self.close();
+                *self = Self::Ended(None);
                 Poll::Ready(Some(Err(error)))
             }
             item => item,
@@ -1178,14 +1189,19 @@ impl<S: Source> Source for Fused<S> {
     type Record = S::Record;
 
     fn list(&self, steps: &mut Steps) {
-        if let Some(source) = &self.0 {
+        if let Self::Open(source) = self {
             source.list(steps);
         }
     }
 
-    fn last_time(&self) -> LastTime<S::Key> {
-        let source = self.0.as_ref();
-        source.map_or_else(LastTime::none, Source::last_time)
+    fn last_time<'a>(&'a self, limit: Option<&'a S::Key>) -> Option<&'a S::Key> {
+        match self {
+            Self::Open(source) => source.last_time(limit),
+            Self::Ended(last) => {
+                let last = last.as_ref()?.downcast_ref()?;
+                Some(at_most(last, limit))
+            }
+        }
     }
 }
 
@@ -1212,8 +1228,8 @@ impl<S: Source> Source for Named<S> {
         self.source.list(steps);
     }
 
-    fn last_time(&self) -> LastTime<S::Key> {
-        self.source.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a S::Key>) -> Option<&'a S::Key> {
+        self.source.last_time(limit)
     }
 }
 
@@ -1267,8 +1283,8 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.source.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }
 
@@ -1407,8 +1423,8 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.source.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }
 
@@ -1464,8 +1480,8 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.source.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }
 
@@ -1515,8 +1531,6 @@ struct InOrder<S, K> {
     step: Step,
     last: Option<K>,
     complete: Option<K>,
-    /// The later one of both, when the input has ended.
-    last_time: Note<K>,
 }
 
 impl<S, K> InOrder<S, K> {
@@ -1526,7 +1540,6 @@ impl<S, K> InOrder<S, K> {
             step,
             last: None,
             complete: None,
-            last_time: Note::default(),
         }
     }
 }
@@ -1544,12 +1557,7 @@ where
         let this = &mut *self;
         let event = match ready!(this.source.poll_next_unpin(cx)) {
             Some(Ok(event)) => event,
-            Some(Err(error)) => return Poll::Ready(Some(Err(error))),
-            None => {
-                let last = this.last.take().max(this.complete.take());
-                let _ = this.last_time.set(last);
-                return Poll::Ready(None);
-            }
+            other => return Poll::Ready(other),
         };
         let (kind, limit, key) = match &event {
             Event::Record(key, _) if this.complete.as_ref().is_some_and(|c| key <= c) => {
@@ -1588,7 +1596,8 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        LastTime::noted(&self.last_time)
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        let last = self.last.as_ref().max(self.complete.as_ref())?;
+        Some(at_most(last, limit))
     }
 }

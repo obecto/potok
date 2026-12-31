@@ -11,7 +11,6 @@ use futures_util::StreamExt;
 use crate::chunks::keep_later;
 use crate::error::Step;
 use crate::event::{Event, EventResult, Key};
-use crate::last_time::{EarlyEnd, LastTime};
 use crate::pipeline::{Fused, Pipeline};
 use crate::watch::{Source, Steps};
 
@@ -39,7 +38,7 @@ where
     pub fn take(self, count: usize) -> Pipeline<impl Source<Key = K, Record = T>> {
         let mut source = self.into_fused();
         if count == 0 {
-            source.close();
+            source.close_at(None);
         }
         let mut left = count;
         let keep = move |_: &T| {
@@ -105,7 +104,6 @@ where
     {
         let source = self.into_fused();
         Pipeline::new(TakeUntil {
-            early_end: EarlyEnd::new(source.last_time()),
             source,
             other,
             last: None,
@@ -246,27 +244,21 @@ enum Keep {
     No,
 }
 
-struct Take<S, K, F> {
+struct Take<S, F> {
     source: Fused<S>,
     keep: F,
-    early_end: EarlyEnd<K>,
     step: Step,
 }
 
-impl<S: Source<Key = K>, K: Key, F> Take<S, K, F> {
+impl<S, F> Take<S, F> {
     fn new(source: Fused<S>, keep: F, step: Step) -> Self {
-        Self {
-            early_end: EarlyEnd::new(source.last_time()),
-            source,
-            keep,
-            step,
-        }
+        Self { source, keep, step }
     }
 }
 
-impl<S: Unpin, K, F> Unpin for Take<S, K, F> {}
+impl<S: Unpin, F> Unpin for Take<S, F> {}
 
-impl<S, F, K, T> Stream for Take<S, K, F>
+impl<S, F, K, T> Stream for Take<S, F>
 where
     S: Source<Key = K, Record = T>,
     F: FnMut(&T) -> Keep,
@@ -280,11 +272,10 @@ where
             match (self.keep)(value) {
                 Keep::Yes => {}
                 Keep::Last => {
-                    self.early_end.end_at(Some(key.clone()));
-                    self.source.close();
+                    self.source.close_at(Some(key));
                 }
                 Keep::No => {
-                    self.early_end.end_at(Some(key.clone()));
+                    self.source.close_at(Some(key));
                     return Poll::Ready(None);
                 }
             }
@@ -293,7 +284,7 @@ where
     }
 }
 
-impl<S, F, K, T> Source for Take<S, K, F>
+impl<S, F, K, T> Source for Take<S, F>
 where
     S: Source<Key = K, Record = T>,
     F: FnMut(&T) -> Keep,
@@ -307,8 +298,8 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.early_end.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }
 
@@ -318,7 +309,6 @@ struct TakeUntil<S, R, K> {
     other: Pipeline<R>,
     /// The latest time so far.
     last: Option<K>,
-    early_end: EarlyEnd<K>,
     step: Step,
 }
 
@@ -336,7 +326,7 @@ where
         let this = &mut *self;
         match this.other.poll_record(cx) {
             Poll::Ready(Some(Ok(_))) => {
-                this.early_end.end_at(this.last.take());
+                this.source.close_at(this.last.as_ref());
                 return Poll::Ready(None);
             }
             Poll::Ready(Some(Err(error))) => {
@@ -369,7 +359,7 @@ where
         steps.add(self.step);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.early_end.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }

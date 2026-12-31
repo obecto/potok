@@ -9,10 +9,9 @@ use futures_util::StreamExt;
 use crate::chunks::keep_later;
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
-use crate::last_time::LastTime;
 use crate::pipeline::{Fused, Pipeline};
 use crate::turn::Turn;
-use crate::watch::{Source, Steps};
+use crate::watch::{Source, Steps, at_most};
 
 impl<S, K, T> Pipeline<S>
 where
@@ -48,6 +47,7 @@ where
             first: self.into_fused(),
             second: other.into_fused(),
             is_first: true,
+            second_has_come: false,
             last: None,
             complete: None,
             turn: Turn::default(),
@@ -61,6 +61,9 @@ struct Concat<S, R, K> {
     second: Fused<R>,
     /// Whether the first stream is still read.
     is_first: bool,
+    /// Whether the second stream has given something or has ended. Until then, the last item is one
+    /// of the first stream.
+    second_has_come: bool,
     /// The key of the last record of the first stream.
     last: Option<K>,
     /// The latest signal of the first stream.
@@ -121,6 +124,7 @@ where
                 }
                 _ => {}
             }
+            this.second_has_come = true;
             return Poll::Ready(item);
         }
     }
@@ -141,9 +145,26 @@ where
         steps.add(self.step);
     }
 
-    /// The second stream decides, unless it had nothing at all.
-    fn last_time(&self) -> LastTime<K> {
-        let (first, second) = (self.first.last_time(), self.second.last_time());
-        first.of_both(second, |first, second| second.or(first))
+    /// The second stream decides from its first item on, unless it had nothing at all.
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        let second = self
+            .second
+            .last_time(limit)
+            .filter(|_| self.second_has_come);
+        if second.is_none() {
+            return self.first.last_time(limit);
+        }
+        // What the first stream has given still counts, because the time never goes back. Its last
+        // key can be the end of a window that was cut short, and then its input did not come so far.
+        let given = later(self.last.as_ref(), self.complete.as_ref());
+        let given = given.and_then(|given| self.first.last_time(Some(given)));
+        later(second, given.map(|given| at_most(given, limit)))
+    }
+}
+
+fn later<'a, K: Key>(one: Option<&'a K>, other: Option<&'a K>) -> Option<&'a K> {
+    match (one, other) {
+        (Some(one), Some(other)) if other.is_later(one) => Some(other),
+        (one, other) => one.or(other),
     }
 }

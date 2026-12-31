@@ -19,14 +19,21 @@ use futures_util::future::{AbortHandle, abortable, poll_fn};
 
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key};
-use crate::last_time::LastTime;
 use crate::pipeline::Fused;
 use crate::runtime::Runtime;
 use crate::turn::Turn;
-use crate::watch::{BufferState, Meter, Source, Steps};
+use crate::watch::{BufferState, Meter, Source, Steps, at_most, came_to};
 
-/// An item of the source. `None` is its end.
-type Message<K, T> = Option<EventResult<K, T>>;
+/// What the writer sends to the reader.
+enum Message<K, T> {
+    /// An item whose input came at least as far as its key, or an error.
+    Item(EventResult<K, T>),
+    /// An item with a key that its input never came to, and the [last time](Source::last_time) that
+    /// it did come to.
+    Beyond(Box<(EventResult<K, T>, Option<K>)>),
+    /// The end, with the last time of the input.
+    End(Option<K>),
+}
 
 /// What the two sides and the watchers have in common.
 struct Shared<K, T, R> {
@@ -105,7 +112,8 @@ pub(crate) struct Buffer<S, K, T, R> {
     step: Step,
     /// The steps up to this one. They are listed at the start, because the source moves to a task.
     steps: Steps,
-    last_time: LastTime<K>,
+    /// How far the input had come with the last message, unless that was as far as its key.
+    last_time: Option<Option<K>>,
 }
 
 enum State<S, K, T, R> {
@@ -141,7 +149,7 @@ where
         source.list(&mut steps);
         steps.add_buffer(step, shared.clone());
         Self {
-            last_time: source.last_time(),
+            last_time: None,
             state: State::Idle(Some(source)),
             shared,
             step,
@@ -169,10 +177,14 @@ where
         let State::Running(reader) = &mut self.state else {
             unreachable!("it was just started")
         };
-        match ready!(reader.poll_receive(cx)) {
-            Some(message) => Poll::Ready(message),
-            None => Poll::Ready(Some(Err(Error::task_stopped(self.step)))),
-        }
+        let (item, last_time) = match ready!(reader.poll_receive(cx)) {
+            Some(Message::Item(item)) => (Some(item), None),
+            Some(Message::Beyond(message)) => (Some(message.0), Some(message.1)),
+            Some(Message::End(last)) => (None, Some(last)),
+            None => (Some(Err(Error::task_stopped(self.step))), None),
+        };
+        self.last_time = last_time;
+        Poll::Ready(item)
     }
 }
 
@@ -190,8 +202,11 @@ where
         steps.add_all(&self.steps);
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.last_time.clone()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        match &self.last_time {
+            Some(last) => last.as_ref().map(|last| at_most(last, limit)),
+            None => limit,
+        }
     }
 }
 
@@ -220,6 +235,7 @@ where
 async fn fill<S, K, T, R>(mut source: Fused<S>, mut writer: Writer<K, T, R>)
 where
     S: Source<Key = K, Record = T>,
+    K: Key,
     R: Runtime,
 {
     let mut turn = Turn::default();
@@ -230,8 +246,18 @@ where
         if !poll_fn(|cx| writer.poll_room(cx)).await {
             return;
         }
-        let message = source.next().await;
-        let last = !matches!(message, Some(Ok(_)));
+        let item = source.next().await;
+        let last = !matches!(item, Some(Ok(_)));
+        let message = match item {
+            None => Message::End(source.last_time(None).cloned()),
+            Some(item) => match &item {
+                Ok(Event::Record(key, _) | Event::CompleteTo(key)) if !came_to(&source, key) => {
+                    let last = source.last_time(Some(key)).cloned();
+                    Message::Beyond(Box::new((item, last)))
+                }
+                _ => Message::Item(item),
+            },
+        };
         let reader_was_waiting = writer.send(message);
         if last {
             return;
@@ -341,7 +367,12 @@ impl<K: Key, T, R> Reader<K, T, R> {
             Some(message) => Some(message),
             None => ready!(self.poll_queue(cx)),
         };
-        if let Some(Some(Ok(Event::Record(key, _)))) = &message {
+        let item = match &message {
+            Some(Message::Item(item)) => Some(item),
+            Some(Message::Beyond(message)) => Some(&message.0),
+            Some(Message::End(_)) | None => None,
+        };
+        if let Some(Ok(Event::Record(key, _))) = item {
             self.unfinished = Some(key.clone());
         }
         Poll::Ready(message)

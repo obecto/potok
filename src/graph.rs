@@ -12,7 +12,6 @@ use crate::chunks::{keep_later, push_last};
 use crate::combine::Latest;
 use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
-use crate::last_time::LastTime;
 use crate::pipeline::Fused;
 use crate::select::{after, from_the_first_other, not_among_the_last};
 use crate::turn::Turn;
@@ -1030,7 +1029,7 @@ where
         }
     }
 
-    fn last_time(&self) -> LastTime<K> {
-        self.source.last_time()
+    fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
+        self.source.last_time(limit)
     }
 }

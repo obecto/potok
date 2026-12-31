@@ -411,7 +411,7 @@ fn two_steps(
         }));
     }
     variants.push(variant(format!("batches of {BATCH}"), move |count| {
-        let batches = first(count).chunks(BATCH).pipeline().buffer(4);
+        let batches = first(count).pipeline().chunks(BATCH).buffer(4);
         sum(batches.flatten().map(second.clone()))
     }));
     variants

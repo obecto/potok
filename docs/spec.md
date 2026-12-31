@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 28 · 31 December 2026**
+**Draft 29 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -753,5 +753,17 @@ An operator is finished when it passes the checks that apply to it.
 
 The first implementation has confirmed two of these decisions. The `graph` closure is convenient to write: the
 handles can be copied, so branches need no clones or lifetimes. Steps without a buffer between them do
-not pay for a task. A small buffer costs a fraction of a microsecond per record, so it is for steps that
-do real work. How much work makes a buffer worth it has not been measured reliably yet.
+not pay for a task.
+
+How much work makes a buffer worth it was measured for two steps that compute without waiting, with two worker
+threads. The step with less work decides. From about 10 µs per record there, a buffer with room for 16 records or
+more made the whole faster in every case. With less work it sometimes helped and sometimes cost more than it
+brought. Groups of 64 records, made with `chunks` and followed by a small buffer, were usually faster, even with
+0.1 µs per record in each step. A group waits until it is full, so this suits inputs with many records.
+
+A `graph` with three windows, two `with_latest_from` and an `accumulate` took about 0.2 µs per record more than the
+same calculation written by hand, on one thread. That was 18 % of the whole time with 1 µs of other work per
+record, and 7 % with 3 µs.
+
+These numbers come from one processor, which was also doing other work. They show the order of magnitude and
+promise nothing. `benches/step_cost.rs` repeats the measurement.

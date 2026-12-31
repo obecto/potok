@@ -21,7 +21,7 @@ use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
 use crate::runtime::Runtime;
-use crate::turn::Turn;
+use crate::turn::{Turn, give_way};
 use crate::watch::{BufferState, Meter, Source, Steps, WatchedError, at_most, behind};
 
 /// What the writer sends to the reader.
@@ -166,7 +166,7 @@ where
         Self {
             // Nothing has come out yet.
             last_time: Some(None),
-            state: State::Running(start(shared.clone(), task)),
+            state: State::Running(start(shared.clone(), task, true)),
             shared,
             step,
             steps,
@@ -217,7 +217,7 @@ where
         if let State::Idle(source) = &mut self.state {
             let source = source.take().expect("a buffer starts once");
             let task = fill(source, Writer::new(self.shared.clone()));
-            self.state = State::Running(start(self.shared.clone(), task));
+            self.state = State::Running(start(self.shared.clone(), task, false));
         }
         let State::Running(reader) = &mut self.state else {
             unreachable!("it was just started")
@@ -266,6 +266,7 @@ where
 fn start<K, T, R: Runtime>(
     shared: Arc<Shared<K, T, R>>,
     task: impl Future<Output = ()> + Send + 'static,
+    is_live: bool,
 ) -> Reader<K, T, R> {
     let (task, handle) = abortable(task);
     shared.runtime.spawn(Box::pin(async {
@@ -275,6 +276,8 @@ fn start<K, T, R: Runtime>(
     Reader {
         shared,
         next: None,
+        is_live,
+        has_made_room: false,
         unfinished: None,
         spare: None,
         task: handle,
@@ -344,10 +347,14 @@ async fn collect<S, K, T, R>(
                 shared.runtime.sleep(max_wait).await;
             }
         });
-        let room = match select(room, time).await {
+        let mut room = match select(room, time).await {
             Either::Left((reader_is_there, _)) => Some(reader_is_there),
             Either::Right(_) => None,
         };
+        if room.is_none() && !max_wait.is_zero() {
+            // The reader can have made room after the last look at it and before the time was up.
+            room = writer.room();
+        }
         match room {
             Some(true) => {
                 if writer.send(message, None) {
@@ -434,6 +441,12 @@ impl<K, T, R: Runtime> Writer<K, T, R> {
         Poll::Pending
     }
 
+    /// Whether the reader is still there, or `None` if there is no room.
+    fn room(&self) -> Option<bool> {
+        let queue = self.shared.lock();
+        (!self.is_full(&queue)).then_some(!queue.reader_is_gone)
+    }
+
     /// The queue of a reader that is gone is empty and stays so.
     fn is_full(&self, queue: &Queue<K, T>) -> bool {
         queue.messages.len() >= self.shared.capacity
@@ -474,8 +487,14 @@ impl<K, T, R> Drop for Writer<K, T, R> {
 struct Reader<K, T, R> {
     shared: Arc<Shared<K, T, R>>,
     /// A message that was taken out just before giving way. If the read is cancelled at that point,
-    /// the message waits here for the next one, in addition to those in the queue.
+    /// the message waits here for the next one, in addition to those in the queue. A live buffer has
+    /// none here.
     next: Option<Message<K, T>>,
+    /// The reader of a live buffer gives a message out at once and gives way at the next read. So a
+    /// cancelled read never holds one more than the buffer has room for.
+    is_live: bool,
+    /// Set if the reader of a live buffer has woken the writer and has not given way since.
+    has_made_room: bool,
     /// The key of the record that went out last. When the next one is asked for, the steps after the
     /// buffer have finished with it.
     unfinished: Option<K>,
@@ -509,6 +528,10 @@ impl<K: Key, T, R> Reader<K, T, R> {
         if processed.is_some() {
             mem::swap(&mut queue.processed, &mut processed);
         }
+        if mem::take(&mut self.has_made_room) {
+            drop(queue);
+            return give_way(cx);
+        }
         let Some(message) = queue.messages.pop_front() else {
             if queue.writer_is_gone {
                 return Poll::Ready(None);
@@ -521,10 +544,13 @@ impl<K: Key, T, R> Reader<K, T, R> {
         let Some(writer) = writer else {
             return Poll::Ready(Some(message));
         };
-        self.next = Some(message);
         writer.wake();
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        if self.is_live {
+            self.has_made_room = true;
+            return Poll::Ready(Some(message));
+        }
+        self.next = Some(message);
+        give_way(cx)
     }
 }
 

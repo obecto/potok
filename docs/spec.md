@@ -557,7 +557,8 @@ Steps, inputs and readers work at different speeds. These rules keep a pipeline 
 
 1. Every buffer has a capacity, including those inside operators such as `zip`.
 2. When a buffer is full, sending waits. The wait reaches back to the source.
-3. No record is dropped because of load.
+3. No record is dropped because of load. Only `live_buffer` can end its input for this reason, and always with an
+   error ([live inputs](#live-inputs)).
 4. When a stream is shared, the slowest reader sets the pace.
 
 potok itself works inside one program. An adapter that takes a stream to another process should keep the same

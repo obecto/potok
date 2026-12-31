@@ -3,8 +3,8 @@
 
 mod support;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -126,7 +126,7 @@ fn it_ends_when_the_time_has_passed_and_there_is_still_no_room() {
         (numbers, watch, poll)
     };
     let read = |numbers: &mut Pipeline<potok::Boxed<'static, i32, i32>>| {
-        // It gives way once after it has made room.
+        // The read after one that has made room gives way once.
         let first = numbers.try_next().now_or_never();
         first.or_else(|| numbers.try_next().now_or_never())
     };
@@ -151,6 +151,69 @@ fn it_ends_when_the_time_has_passed_and_there_is_still_no_room() {
     assert_eq!(error_of(&watch), None);
     poll(5 * SECOND);
     assert_eq!(error_of(&watch), too_long("4"));
+}
+
+/// The reader is on another thread. It takes a record after the task has looked for room and before
+/// the task looks at the clock.
+#[test]
+fn room_that_is_made_just_before_the_time_is_up_is_used() {
+    for is_dropped in [false, true] {
+        let task = OneTask::new();
+        let (source, taken) = counted();
+        let numbers = source.keyed(|x| *x);
+        let mut numbers = numbers.live_buffer_on(1, 5 * SECOND, task.clone()).boxed();
+        let watch = numbers.watch();
+        task.poll(noop_waker_ref());
+        task.advance(4 * SECOND);
+        let (clock, (give_back, left)) = (task.clone(), std::sync::mpsc::channel());
+        task.poll_with(noop_waker_ref(), move || {
+            if !is_dropped {
+                let first = numbers.try_next().now_or_never();
+                assert_eq!(first.unwrap().unwrap(), Some(1));
+                give_back.send(numbers).unwrap();
+            }
+            clock.advance(SECOND);
+        });
+        assert_eq!(error_of(&watch), None);
+        let numbers = left.try_recv().ok();
+        assert_eq!(numbers.is_none(), is_dropped);
+        // The task goes on to the third record only if there is still a reader.
+        let expected = if is_dropped { 2 } else { 3 };
+        assert_eq!(taken.load(Ordering::SeqCst), expected);
+        if let Some(mut numbers) = numbers {
+            let gives_way = numbers.try_next().now_or_never();
+            assert!(gives_way.is_none());
+            let second = numbers.try_next().now_or_never();
+            assert_eq!(second.unwrap().unwrap(), Some(2));
+        }
+    }
+}
+
+/// A read that is dropped before it gives a record has not made room for another one either.
+#[test]
+fn a_dropped_read_keeps_the_limit() {
+    for capacity in 1..5 {
+        let rt = TestRuntime::new(capacity as u64);
+        let (source, taken) = counted();
+        let numbers = source.keyed(|x| *x);
+        let mut numbers = numbers.live_buffer_on(capacity, YEAR, rt.clone());
+        let watch = numbers.watch();
+        let mut given = 0;
+        for _ in 0..20 {
+            rt.settle();
+            let ahead = taken.load(Ordering::SeqCst) - given;
+            assert_eq!(ahead, capacity + 1);
+            let read = numbers.try_next().now_or_never();
+            // It has asked for the next record, so the one before is processed.
+            let last = (given > 0).then(|| given.to_string());
+            assert_eq!(state(&watch).last_key, last);
+            if let Some(number) = read {
+                given += 1;
+                assert_eq!(number.unwrap(), Some(given as u64));
+            }
+        }
+        assert_eq!(given, 10, "every other read gives way");
+    }
 }
 
 /// Together they wait for much longer than one of them may.
@@ -317,6 +380,30 @@ fn a_merge_gives_the_earlier_records_of_the_other_input_first() {
     let (records, error) = read_all(&rt, live.merge(other));
     assert_eq!(records, [5, 10, 15, 20, 25, 29]);
     assert_eq!(waited_too_long(error).as_deref(), Some("30"));
+}
+
+/// A signal that has room comes after the records of its time. The error of one that has none stands
+/// where a record would stand.
+#[test]
+fn a_merge_gives_the_error_of_a_signal_the_place_of_a_record() {
+    let rt = TestRuntime::new(1);
+    let merged = |capacity| {
+        let events = [Event::Record(3, 'a'), Event::CompleteTo(5)];
+        let live = potok::from_events(stream::iter(events));
+        let live = live.live_buffer_on(capacity, SECOND, rt.clone());
+        let other = [Event::Record(4, 'b'), Event::Record(5, 'c')];
+        let other = potok::from_events(stream::iter(other));
+        rt.run(rt.sleep(2 * SECOND));
+        let events = live.merge(other).into_events().collect::<Vec<_>>();
+        let events = rt.run(events).into_iter();
+        let events = events.map(|event| event.map_err(|error| waited_too_long(Some(error))));
+        events.collect::<Vec<_>>()
+    };
+    let first = [Ok(Event::Record(3, 'a')), Ok(Event::Record(4, 'b'))];
+    let in_time = [Ok(Event::Record(5, 'c')), Ok(Event::CompleteTo(5))];
+    assert_eq!(merged(2), [first.clone(), in_time].concat());
+    let too_late = [Err(Some("5".to_owned()))];
+    assert_eq!(merged(1), [&first[..], &too_late].concat());
 }
 
 #[test]
@@ -487,5 +574,101 @@ proptest! {
         }
         drop(events);
         prop_assert_eq!(rt.settle(), 0);
+    }
+}
+
+/// The reader of a buffer with the numbers from 1 on. Each read is polled once and then dropped.
+struct Reads {
+    numbers: Pipeline<potok::Boxed<'static, u64, u64>>,
+    given: u64,
+    error: Option<Error>,
+}
+
+impl Reads {
+    fn read(&mut self) {
+        match self.numbers.try_next().now_or_never() {
+            Some(Ok(Some(number))) => {
+                assert_eq!(number, self.given + 1);
+                self.given = number;
+            }
+            Some(Ok(None)) => assert!(self.error.is_some(), "the numbers have no end"),
+            Some(Err(error)) => self.error = Some(error),
+            None => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    /// Time passes.
+    Wait(u64),
+    Read,
+    /// The task goes on.
+    Poll,
+    /// The task goes on. After it has looked for room and before it looks at the clock, there are so
+    /// many reads, and then time passes.
+    PollWith(usize, u64),
+}
+
+fn action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        (0_u64..5).prop_map(Action::Wait),
+        Just(Action::Read),
+        Just(Action::Poll),
+        (0_usize..3, 0_u64..5).prop_map(|(reads, wait)| Action::PollWith(reads, wait)),
+    ]
+}
+
+fn check_reads_at_any_moment(capacity: usize, max_wait: u64, actions: &[Action]) {
+    let task = OneTask::new();
+    let (source, taken) = counted();
+    let numbers = source.keyed(|x| *x);
+    let numbers = numbers.live_buffer_on(capacity, Duration::from_millis(max_wait), task.clone());
+    let numbers = numbers.boxed();
+    let watch = numbers.watch();
+    let reads = Arc::new(Mutex::new(Reads {
+        numbers,
+        given: 0,
+        error: None,
+    }));
+    for action in actions {
+        let had_failed = error_of(&watch).is_some();
+        match *action {
+            Action::Wait(time) => task.advance(Duration::from_millis(time)),
+            Action::Read => reads.lock().unwrap().read(),
+            Action::Poll => task.poll(noop_waker_ref()),
+            Action::PollWith(count, time) => {
+                let (clock, reads) = (task.clone(), reads.clone());
+                task.poll_with(noop_waker_ref(), move || {
+                    (0..count).for_each(|_| reads.lock().unwrap().read());
+                    clock.advance(Duration::from_millis(time));
+                });
+            }
+        }
+        let given = reads.lock().unwrap().given;
+        let ahead = taken.load(Ordering::SeqCst) - given as usize;
+        assert!(ahead <= capacity + 1, "{ahead} records are held");
+        let failed = error_of(&watch);
+        if let Some((_, key)) = failed.filter(|_| !had_failed) {
+            assert_eq!(state(&watch).filled, capacity, "there was room");
+            assert_eq!(key, Some((given + capacity as u64 + 1).to_string()));
+        }
+    }
+    let reads = reads.lock().unwrap();
+    if let Some(error) = &reads.error {
+        assert_eq!(error.key(), Some(&*(reads.given + 1).to_string()));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    #[test]
+    fn it_keeps_its_limits_whenever_it_is_read(
+        capacity in 1_usize..4,
+        max_wait in 1_u64..10,
+        actions in prop::collection::vec(action(), 0..60),
+    ) {
+        check_reads_at_any_moment(capacity, max_wait, &actions);
     }
 }

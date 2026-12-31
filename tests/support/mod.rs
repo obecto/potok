@@ -198,9 +198,11 @@ pub struct OneTask {
     task: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     clock: Arc<Mutex<Instant>>,
     reading: Arc<Mutex<Option<Reading>>>,
+    before_timer: Arc<Mutex<Option<Other>>>,
 }
 
 type Reading = Box<dyn FnOnce() -> Instant + Send>;
+type Other = Box<dyn FnOnce() + Send>;
 
 impl OneTask {
     pub fn new() -> Self {
@@ -208,6 +210,7 @@ impl OneTask {
             task: Arc::default(),
             clock: Arc::new(Mutex::new(Instant::now())),
             reading: Arc::default(),
+            before_timer: Arc::default(),
         }
     }
 
@@ -219,6 +222,14 @@ impl OneTask {
     /// before and after that moment, and returns the time that was read.
     pub fn replace_next_reading(&self, reading: impl FnOnce() -> Instant + Send + 'static) {
         *self.reading.lock().unwrap() = Some(Box::new(reading));
+    }
+
+    /// Polls the task and runs `other` just before a timer in it looks at the clock. It stands for what
+    /// other threads do at that moment. Without a timer it does not run.
+    pub fn poll_with(&self, waker: &Waker, other: impl FnOnce() + Send + 'static) {
+        *self.before_timer.lock().unwrap() = Some(Box::new(other));
+        self.poll(waker);
+        self.before_timer.lock().unwrap().take();
     }
 
     /// Polls the task, if it has not completed.
@@ -252,7 +263,12 @@ impl Runtime for OneTask {
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         let clock = self.clock.clone();
         let until = *clock.lock().unwrap() + duration;
+        let before_timer = self.before_timer.clone();
         Box::pin(std::future::poll_fn(move |_| {
+            let other = before_timer.lock().unwrap().take();
+            if let Some(other) = other {
+                other();
+            }
             match *clock.lock().unwrap() >= until {
                 true => Poll::Ready(()),
                 false => Poll::Pending,

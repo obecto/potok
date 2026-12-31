@@ -47,7 +47,7 @@ use crate::watch::{Source, Steps, Watch, at_most, behind};
 /// # Ok::<(), potok::Error>(())
 /// # }).unwrap();
 /// ```
-#[must_use = "a pipeline does nothing until it is read"]
+#[must_use = "a pipeline gives its results only when it is read"]
 pub struct Pipeline<S> {
     events: Fused<S>,
     turn: Turn,
@@ -791,7 +791,9 @@ where
     /// The error is of the kind [`WaitedTooLong`](crate::ErrorKind::WaitedTooLong). It has the key of
     /// the record that found no room, which is where the gap begins. The stream first gives the
     /// records that were accepted, and then the error. [`watch`](Self::watch) shows it
-    /// [at once](crate::BufferState::error).
+    /// [at once](crate::BufferState::error). In a [`merge`](Self::merge), the error has the place of a
+    /// record with this key, also if it was a `CompleteTo`, which itself would come out after the
+    /// records of that time.
     ///
     /// ```
     /// use std::time::Duration;

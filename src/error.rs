@@ -248,10 +248,12 @@ impl fmt::Display for Error {
                 )
             }
             ErrorKind::WaitedTooLong => {
-                write!(
-                    f,
-                    "{step}: the item with key {key} waited too long for room"
-                )
+                write!(f, "{step}: ")?;
+                match self.key() {
+                    Some(key) => write!(f, "the item with key {key}")?,
+                    None => write!(f, "an item")?,
+                }
+                write!(f, " waited too long for room")
             }
             ErrorKind::TimeOutOfRange => {
                 write!(

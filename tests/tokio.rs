@@ -298,6 +298,8 @@ async fn a_live_buffer_uses_the_clock_of_tokio() {
     assert_eq!(too_late.try_next().await.unwrap(), Some(2));
     let error = too_late.try_next().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WaitedTooLong);
+    let text = format!("{}: an item waited too long for room", error.step());
+    assert_eq!(error.to_string(), text);
 }
 
 /// It starts when it is built, so it cannot wait for a runtime.

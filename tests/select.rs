@@ -143,16 +143,14 @@ proptest! {
             let last = expected.iter().filter_map(|item| keys(item).0).max();
             let complete = expected.iter().filter_map(|item| keys(item).1).max();
             let passed = |time: u8| Some(time) <= complete || Some(time) < last;
-            let mut started = false;
             for item in read_with_keys(&runtime, two()) {
                 match item {
-                    Item::Complete(time) if !started && passed(time) => continue,
-                    Item::Record((time, _)) if !started && passed(time) =>
+                    Item::Complete(time) if passed(time) => continue,
+                    Item::Record((time, _)) if passed(time) =>
                     {
                         expected.push(Item::Failed('c', Some(time)));
                         break;
                     }
-                    Item::Record(_) => started = true,
                     _ => {}
                 }
                 expected.push(item);
@@ -386,6 +384,26 @@ fn a_signal_for_the_last_record_goes_on() {
         Event::CompleteTo(10),
     ];
     assert_eq!(collect(both.into_events()), expected);
+}
+
+/// The second stream may repeat what the first one has said, also after its own first record.
+#[test]
+fn a_signal_that_the_first_one_has_sent_stays_left_out() {
+    let record = Event::Record(11, 'b');
+    let first = potok::from_events(stream::iter([Event::CompleteTo(10)]));
+    let second = stream::iter([record, Event::CompleteTo(10)]);
+    let both = first.concat(potok::from_events(second));
+    assert_eq!(collect(both.into_events()), [Event::CompleteTo(10), record]);
+}
+
+/// The signal for the key of the last record says something new, and an older one does not.
+#[test]
+fn a_signal_before_the_last_record_of_the_first_one_stays_left_out() {
+    let (a, b) = (Event::Record(10, 'a'), Event::Record(10, 'b'));
+    let first = potok::from_events(stream::iter([a]));
+    let second = stream::iter([b, Event::CompleteTo(9), Event::CompleteTo(10)]);
+    let both = first.concat(potok::from_events(second));
+    assert_eq!(collect(both.into_events()), [a, b, Event::CompleteTo(10)]);
 }
 
 #[test]

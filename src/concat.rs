@@ -60,7 +60,7 @@ struct Concat<S, R, K> {
     second: Fused<R>,
     /// Whether the first stream is still read.
     is_first: bool,
-    /// The key of the last record of the first stream, until the second one has gone on from it.
+    /// The key of the last record of the first stream.
     last: Option<K>,
     /// The latest signal of the first stream.
     complete: Option<K>,
@@ -113,9 +113,6 @@ where
                         let error = Error::out_of_order(kind, this.step, limit.describe());
                         return Poll::Ready(Some(Err(error.at_key(key))));
                     }
-                    // The second stream is in order itself, so its other records are later too.
-                    this.last = None;
-                    this.complete = None;
                 }
                 Some(Ok(Event::CompleteTo(key))) if this.passed(key).is_some() => {
                     ready!(this.turn.poll_go_on(cx));

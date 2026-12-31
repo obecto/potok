@@ -151,6 +151,26 @@ fn earlier_items_of_the_same_record_arrive_before_an_error() {
     assert!(results[2].is_err());
 }
 
+/// The items without a value go through `skip_while` too, and the other branch still has them.
+#[test]
+fn selected_items_of_a_flatten_meet_the_others_again() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let records = stream::iter([vec![1, 2, 3], vec![4, 6], vec![], vec![5, 9, 1]]);
+    let pairs = records.pipeline().graph(|r| {
+        let item = r.flatten();
+        let tens = item.filter_map(|x| (x % 3 != 0).then_some(x * 10));
+        let since_40 = tens.skip_while(move |x| {
+            seen.lock().unwrap().push(*x);
+            *x < 40
+        });
+        since_40.combine_latest(item)
+    });
+    let expected = [(40, 4), (40, 6), (50, 5), (50, 9), (10, 1)];
+    assert_eq!(collect(pairs).unwrap(), expected);
+    assert_eq!(*calls.lock().unwrap(), [10, 20, 40]);
+}
+
 #[test]
 fn a_branch_that_leaves_a_record_out_keeps_its_earlier_value() {
     let pairs = stream::iter([1, 2, 3]).pipeline().graph(|n| {

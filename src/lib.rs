@@ -55,7 +55,7 @@ mod window;
 pub use error::{BoxError, Error, ErrorKind, Step};
 pub use event::{Event, EventResult, Key, Unkeyed};
 pub use function::{Out, stream};
-pub use graph::{CanFail, Handle};
+pub use graph::{CanFail, GroupHandle, Handle};
 pub use group::Groups;
 pub use list::{MergeList, UnionList, merge, union};
 pub use pipeline::{Boxed, Input, IntoPipeline, Pipeline, TryMap, from_events, try_from_events};

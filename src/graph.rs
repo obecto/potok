@@ -1,5 +1,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -8,7 +10,7 @@ use futures_core::Stream;
 
 use crate::chunks::{keep_later, push_last};
 use crate::combine::Latest;
-use crate::error::{BoxError, Error, Step};
+use crate::error::{BoxError, Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
 use crate::turn::Turn;
@@ -250,6 +252,71 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
         })
     }
 
+    /// Keeps a separate state for each group in the next step, for up to `capacity` groups.
+    ///
+    /// The function says to which group a record belongs. The result is the group together with the
+    /// value, and the grouping ends after that one step.
+    ///
+    /// ```
+    /// use futures::TryStreamExt;
+    /// use potok::prelude::*;
+    ///
+    /// # futures::executor::block_on(async {
+    /// let rain = [("north", 2), ("south", 1), ("north", 3)];
+    /// let rain = futures::stream::iter(rain).pipeline();
+    /// let totals = rain.graph(|r| {
+    ///     let place = r.group_by(|r| r.0, 100).accumulate(0, |total, r| *total += r.1);
+    ///     let all = r.accumulate(0, |total, r| *total += r.1);
+    ///     place.combine_latest(all).map(|((place, total), all)| (place, total, all))
+    /// });
+    /// let totals: Vec<_> = totals.try_collect().await?;
+    /// assert_eq!(totals, [("north", 2, 2), ("south", 1, 3), ("north", 5, 6)]);
+    /// # Ok::<(), potok::Error>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// The groups in a graph do not end. For groups that end, or for chunks and windows of groups,
+    /// use [`Pipeline::group_by`](crate::Pipeline::group_by) before the graph.
+    ///
+    /// # Errors
+    ///
+    /// One more group ends the stream with an error of the kind
+    /// [`CapacityReached`](ErrorKind::CapacityReached).
+    ///
+    /// # Panics
+    ///
+    /// If the capacity is 0.
+    #[track_caller]
+    pub fn group_by<G>(
+        self,
+        mut group: impl FnMut(&T) -> G + Send + 'static,
+        capacity: usize,
+    ) -> GroupHandle<'g, G, T>
+    where
+        G: Eq + Hash + Clone + Send + 'static,
+    {
+        assert!(capacity > 0, "`group_by` needs room for at least one group");
+        let place = Step::here("group_by");
+        let mut numbers = HashMap::new();
+        let records = self.step(place, move |value| {
+            let Some(value) = value else { return Ok(None) };
+            let name = group(&value);
+            let count = numbers.len();
+            let number = match numbers.get(&name) {
+                Some(number) => *number,
+                None if count == capacity => {
+                    return Err(Error::new(ErrorKind::CapacityReached, place).into());
+                }
+                None => {
+                    numbers.insert(name.clone(), count);
+                    count
+                }
+            };
+            Ok(Some((name, number, value)))
+        });
+        GroupHandle { records }
+    }
+
     /// Turns records that hold several items into separate records.
     ///
     /// Each item goes through all the following steps before the next one starts.
@@ -434,6 +501,74 @@ impl<'g, T: Clone + Send + 'static, M> Handle<'g, T, M> {
             _graph: PhantomData,
             _value: PhantomData,
         }
+    }
+}
+
+/// The records of each group in a graph, from [`Handle::group_by`]. The next step is still to be
+/// said.
+#[must_use = "the next step says what to do with each group"]
+pub struct GroupHandle<'g, G, T> {
+    /// Each record with its group and the number of the group, counted from 0 in the order in which
+    /// they appeared.
+    records: Handle<'g, (G, usize, T)>,
+}
+
+impl<'g, G, T> GroupHandle<'g, G, T>
+where
+    G: Clone + Send + 'static,
+    T: Clone + Send + 'static,
+{
+    /// Like [`Handle::accumulate`], with a state for each group. Every group begins with a copy of
+    /// `start`.
+    #[track_caller]
+    pub fn accumulate<A>(
+        self,
+        start: A,
+        mut f: impl FnMut(&mut A, T) + Send + 'static,
+    ) -> Handle<'g, (G, A)>
+    where
+        A: Clone + Send + 'static,
+    {
+        self.each(Step::here("accumulate"), start, move |state, value| {
+            f(state, value);
+            Some(state.clone())
+        })
+    }
+
+    /// Like [`Handle::sliding`], with the last records of each group.
+    ///
+    /// # Panics
+    ///
+    /// If the size is 0.
+    #[track_caller]
+    pub fn sliding(self, size: usize) -> Handle<'g, (G, Vec<T>)> {
+        assert!(size > 0, "`sliding` needs at least one record");
+        self.each(Step::here("sliding"), Vec::new(), move |last, value| {
+            push_last(last, size, value)
+        })
+    }
+
+    fn each<A, U>(
+        self,
+        step: Step,
+        start: A,
+        mut f: impl FnMut(&mut A, T) -> Option<U> + Send + 'static,
+    ) -> Handle<'g, (G, U)>
+    where
+        A: Clone + Send + 'static,
+        U: Send + 'static,
+    {
+        // By the number of the group.
+        let mut states = Vec::new();
+        self.records.step(step, move |record| {
+            let Some((name, number, value)) = record else {
+                return Ok(None);
+            };
+            if number == states.len() {
+                states.push(start.clone());
+            }
+            Ok(f(&mut states[number], value).map(|value| (name, value)))
+        })
     }
 }
 

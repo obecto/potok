@@ -385,10 +385,12 @@ fn groups_without_a_result() {
     });
 }
 
+/// How many groups the tests of many groups have.
+const COUNT: usize = 10_000;
+
 /// One record ends all groups before it, and none of them has a result.
 #[test]
 fn many_groups_that_end_at_once() {
-    const COUNT: usize = 10_000;
     within_limit(|| {
         let times = (0..=COUNT).map(|x| if x < COUNT { 0_u64 } else { 9 });
         let source = stream::iter(times.enumerate()).keyed(|x| x.1);
@@ -426,10 +428,17 @@ impl Drop for Name {
     }
 }
 
-/// The number of all pauses would not show one long poll, so this looks at each poll.
-fn no_poll_handles_many_names<T>(name: &str, groups: impl Stream<Item = T>, results: usize) {
+/// The number of all pauses would not show one long poll, so this looks at each poll. A step that
+/// only moves the names is seen by its pauses between the end of the input and the next result.
+fn the_end_takes_many_polls<T>(
+    name: &str,
+    groups: impl Stream<Item = T>,
+    has_ended: &Cell<bool>,
+    results: usize,
+) {
+    has_ended.set(false);
     let mut groups = pin!(groups);
-    let mut seen = 0;
+    let (mut seen, mut pauses) = (0, 0);
     loop {
         let before = NAMES.get();
         let result = groups
@@ -440,23 +449,29 @@ fn no_poll_handles_many_names<T>(name: &str, groups: impl Stream<Item = T>, resu
         match result {
             Poll::Ready(Some(_)) => seen += 1,
             Poll::Ready(None) => break,
+            Poll::Pending if has_ended.get() && seen == 0 => pauses += 1,
             Poll::Pending => {}
         }
     }
     assert_eq!(seen, results, "{name}");
+    assert!(pauses > COUNT / TOO_MANY, "{name}: {pauses} pauses");
 }
 
 #[test]
 fn the_end_of_many_groups() {
-    const COUNT: usize = 10_000;
     within_limit(|| {
+        let has_ended = &Cell::new(false);
         let groups = || {
-            let source = stream::iter(0..COUNT).keyed(|_| 1_u64);
+            let end = stream::poll_fn(|_| {
+                has_ended.set(true);
+                Poll::Ready(None)
+            });
+            let source = stream::iter(0..COUNT).chain(end).keyed(|_| 1_u64);
             source.group_by(|x| Name(*x), COUNT)
         };
-        no_poll_handles_many_names("chunks", groups().chunks(2), COUNT);
-        no_poll_handles_many_names("idle chunks", groups().idle(5).chunks(2), COUNT);
-        no_poll_handles_many_names("windows", groups().window(5).records(2), COUNT);
-        no_poll_handles_many_names("no results", groups().idle(5).sliding(2), 0);
+        the_end_takes_many_polls("chunks", groups().chunks(2), has_ended, COUNT);
+        the_end_takes_many_polls("idle chunks", groups().idle(5).chunks(2), has_ended, COUNT);
+        the_end_takes_many_polls("windows", groups().window(5).records(2), has_ended, COUNT);
+        the_end_takes_many_polls("no results", groups().idle(5).sliding(2), has_ended, 0);
     });
 }

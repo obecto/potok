@@ -258,6 +258,8 @@ enum Node {
     Add(usize, i64),
     Keep(usize, i64),
     Sum(usize),
+    /// A sum for each remainder.
+    Groups(usize, i64),
     Chunk(usize, usize),
     Last(usize, usize),
     Join(usize, usize),
@@ -269,6 +271,7 @@ fn node() -> impl Strategy<Value = Node> {
         (any::<usize>(), -9_i64..9).prop_map(|(at, by)| Node::Add(at, by)),
         (any::<usize>(), 1_i64..4).prop_map(|(at, by)| Node::Keep(at, by)),
         any::<usize>().prop_map(Node::Sum),
+        (any::<usize>(), 1_i64..4).prop_map(|(at, by)| Node::Groups(at, by)),
         (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Chunk(at, size)),
         (any::<usize>(), 1_usize..5).prop_map(|(at, size)| Node::Last(at, size)),
         (any::<usize>(), any::<usize>()).prop_map(|(a, b)| Node::Join(a, b)),
@@ -301,6 +304,15 @@ fn build<'g>(input: Handle<'g, Value>, nodes: &[Node]) -> Handle<'g, Value> {
             Node::Sum(from) => at(from).accumulate((0_i64, 0), |sum, (x, record)| {
                 *sum = (sum.0.wrapping_add(x) % 1000, record);
             }),
+            Node::Groups(from, by) => {
+                let by = *by;
+                at(from)
+                    .group_by(move |(x, _)| x % by, 5)
+                    .accumulate((0_i64, 0), |sum, (x, record)| {
+                        *sum = (sum.0.wrapping_add(x) % 1000, record);
+                    })
+                    .map(|(group, (sum, record))| ((sum * 7 + group) % 1000, record))
+            }
             Node::Chunk(from, size) => at(from).chunks(*size).map(|chunk| mix(&chunk)),
             Node::Last(from, size) => at(from).sliding(*size).map(|last| mix(&last)),
             Node::Join(a, b) => at(a)
@@ -333,6 +345,13 @@ fn expected(input: &[i64], nodes: &[Node]) -> Vec<Value> {
                 Node::Sum(from) => new[from % count].map(|(x, r)| {
                     sums[count] = sums[count].wrapping_add(x) % 1000;
                     (sums[count], r)
+                }),
+                Node::Groups(from, by) => new[from % count].map(|(x, r)| {
+                    // All values that the step has had so far.
+                    lists[count].push((x, r));
+                    let group = lists[count].iter().filter(|(y, _)| y % by == x % by);
+                    let sum = group.fold(0_i64, |sum, (y, _)| sum.wrapping_add(*y) % 1000);
+                    ((sum * 7 + x % by) % 1000, r)
                 }),
                 Node::Chunk(from, size) => {
                     let list = &mut lists[count];

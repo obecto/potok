@@ -90,6 +90,8 @@ fn every_operator_is_listed_after_its_inputs() {
     );
     let groups = one().group_by(|x| *x, 9).accumulate(0, |sum, x| *sum += x);
     assert_eq!(operators(&groups), ["pipeline", "group_by", "accumulate"]);
+    let groups = one().graph(|x| x.group_by(|x| *x, 9).accumulate(0, |sum, x| *sum += x));
+    assert_eq!(operators(&groups), ["pipeline", "group_by", "accumulate"]);
 
     let filtered = || one().filter(|_| true);
     let both = ["pipeline", "filter", "pipeline"];

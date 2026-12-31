@@ -66,6 +66,18 @@ fn expected_states(items: &[Item], groups: &[u8], idle: Option<u8>) -> Vec<Item<
     items.iter().map(item).collect()
 }
 
+/// What `sliding` gives where `accumulate` gives all records.
+fn last_of_states(states: Vec<Item<Out<Vec<Record>>>>, size: usize) -> Vec<Item<Out<Vec<Record>>>> {
+    let last = |item: Item<Out<Vec<Record>>>| match item {
+        Item::Record((time, (group, all))) => {
+            let first = all.len().checked_sub(size)?;
+            Some(Item::Record((time, (group, all[first..].to_vec()))))
+        }
+        other => Some(other),
+    };
+    states.into_iter().filter_map(last).collect()
+}
+
 /// Goes through all groups for every item.
 fn expected_chunks(
     items: &[Item],
@@ -298,16 +310,30 @@ proptest! {
 
         let all = source().accumulate(Vec::new(), |all, record| all.push(record));
         prop_assert_eq!(read_with_keys(&rt, all), expected.clone());
-
         let last = source().sliding(size);
-        let expected: Vec<_> = expected.into_iter().filter_map(|item| match item {
-            Item::Record((time, (group, all))) => {
-                let first = all.len().checked_sub(size)?;
-                Some(Item::Record((time, (group, all[first..].to_vec()))))
-            }
-            other => Some(other),
-        }).collect();
-        prop_assert_eq!(read_with_keys(&rt, last), expected);
+        prop_assert_eq!(read_with_keys(&rt, last), last_of_states(expected, size));
+    }
+
+    #[test]
+    fn a_graph_gives_the_complete_expected_result(
+        input in input('a'),
+        delays in delays(),
+        groups in groups(),
+        size in 1_usize..4,
+        seed: u64,
+    ) {
+        let rt = TestRuntime::new(seed);
+        let expected = expected_states(&input, &groups, None);
+
+        let names = groups.clone();
+        let all = start(&rt, &input, &delays).graph(|r| {
+            let groups = r.group_by(move |r| names[r.2], 4);
+            groups.accumulate(Vec::new(), |all, record| all.push(record))
+        });
+        prop_assert_eq!(read_with_keys(&rt, all), expected.clone());
+        let last = start(&rt, &input, &delays);
+        let last = last.graph(|r| r.group_by(move |r| groups[r.2], 4).sliding(size));
+        prop_assert_eq!(read_with_keys(&rt, last), last_of_states(expected, size));
     }
 
     #[test]
@@ -530,6 +556,25 @@ fn too_many_groups_are_an_error() {
 }
 
 #[test]
+fn too_many_groups_in_a_graph_are_an_error() {
+    let input = events([At(1, 'a'), At(2, 'b'), At(3, 'a'), At(6, 'c'), At(7, 'a')]);
+    let count = |count: &mut u32, _| *count += 1;
+    let (seen, error) = all(input.graph(|r| r.group_by(|g| *g, 2).accumulate(0, count)));
+    let expected = [
+        (1, Some(('a', 1))),
+        (2, Some(('b', 1))),
+        (3, Some(('a', 2))),
+    ];
+    assert_eq!(seen, expected);
+    let error = error.unwrap();
+    assert_eq!(error.kind(), ErrorKind::CapacityReached);
+    assert_eq!(
+        (error.step().operator, error.key()),
+        ("group_by", Some("6"))
+    );
+}
+
+#[test]
 fn the_errors_of_the_step_have_its_name() {
     let groups = || events([At(1, 'a'), At(2, 'a'), At(250, 'b')]).group_by(|g| *g, 9);
     let error = all(groups().window(10).records(1)).1.unwrap();
@@ -645,4 +690,16 @@ fn a_window_of_zero_is_refused() {
 #[should_panic(expected = "a session needs a gap")]
 fn a_session_of_zero_is_refused() {
     let _ = events([]).group_by(|g| *g, 1).session(0);
+}
+
+#[test]
+#[should_panic(expected = "`group_by` needs room for at least one group")]
+fn no_room_for_a_group_in_a_graph_is_refused() {
+    drop(events([]).graph(|r| r.group_by(|g| *g, 0).sliding(1)));
+}
+
+#[test]
+#[should_panic(expected = "`sliding` needs at least one record")]
+fn sliding_over_zero_in_a_graph_is_refused() {
+    drop(events([]).graph(|r| r.group_by(|g| *g, 1).sliding(0)));
 }

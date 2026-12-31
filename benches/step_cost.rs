@@ -338,7 +338,14 @@ fn functions_and_lists() -> Vec<Variant> {
             let groups = records.group_by(|x| x % 100, 100);
             sum(groups.accumulate(0, |sum, x| *sum ^= x).map(|g| g.1))
         }),
-        variant("the same with `idle`", |count| {
+        variant("the same in a `graph`", |count| {
+            let records = stream::iter((0..count).map(black_box)).pipeline();
+            sum(records.graph(|r| {
+                let groups = r.group_by(|x| x % 100, 100);
+                groups.accumulate(0, |sum, x| *sum ^= x).map(|g| g.1)
+            }))
+        }),
+        variant("`group_by` 100 groups, `idle`, `accumulate`", |count| {
             let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
             let groups = records.group_by(|x| x % 100, 100).idle(1000);
             sum(groups.accumulate(0, |sum, x| *sum ^= x).map(|g| g.1))

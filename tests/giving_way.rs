@@ -6,6 +6,7 @@
 mod support;
 
 use std::cell::Cell;
+use std::future::{pending, ready};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,12 +40,18 @@ fn endless<T>(
     (source, taken)
 }
 
-/// Reads a stream whose source never waits, several times until it gives way.
+/// Reads a stream whose source never waits, several times until it gives way. It asks for each of
+/// them once.
 fn gives_way(name: &str, stream: impl Stream, taken: &AtomicUsize) {
+    let wakes = wakes_per_turn(name, stream, taken);
+    assert_eq!(wakes, [1; 5], "{name} asks to be continued");
+}
+
+fn wakes_per_turn(name: &str, stream: impl Stream, taken: &AtomicUsize) -> [usize; 5] {
     let mut stream = pin!(stream);
     let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
     let waker = waker(wakes.clone());
-    for turn in 1..=5 {
+    std::array::from_fn(|_| {
         let before = taken.load(Ordering::SeqCst);
         while let Poll::Ready(item) = stream.as_mut().poll_next(&mut Context::from_waker(&waker)) {
             assert!(item.is_some(), "{name} ended");
@@ -52,9 +59,8 @@ fn gives_way(name: &str, stream: impl Stream, taken: &AtomicUsize) {
         let taken = taken.load(Ordering::SeqCst) - before;
         assert!(taken > 0, "{name} does not go on");
         assert!(taken < TOO_MANY, "{name} took {taken} records in one turn");
-        let wakes = wakes.0.load(Ordering::SeqCst);
-        assert_eq!(wakes, turn, "{name} asks to be continued");
-    }
+        wakes.0.swap(0, Ordering::SeqCst)
+    })
 }
 
 #[test]
@@ -76,6 +82,11 @@ fn a_step_that_leaves_out_every_record() {
         let source = source.pipeline();
         let skipped = source.graph(|x| x.try_map(fail).on_error(|_| Ok(None)));
         gives_way("on_error in a graph", skipped, &taken);
+
+        let (source, taken) = endless(|x| x);
+        let failing = source.pipeline().try_map_async(|x| ready(fail(x)), 4);
+        let skipped = failing.on_error(|_| Ok(None));
+        gives_way("on_error of async calls", skipped, &taken);
 
         let (source, taken) = endless(|x| x);
         gives_way(
@@ -106,6 +117,26 @@ fn a_step_that_leaves_out_every_record() {
     });
 }
 
+/// The first call never ends, so nothing comes out, however much the step reads. A wake-up can also
+/// come from the calls, so there can be several.
+#[test]
+fn async_calls_that_hold_everything_back() {
+    within_limit(|| {
+        let (source, taken) = endless(|x| x);
+        let calls = source.pipeline().map_async(|_| pending::<()>(), usize::MAX);
+        let wakes = wakes_per_turn("map_async", calls, &taken);
+        assert!(!wakes.contains(&0), "{wakes:?}");
+
+        let (source, taken) = endless(|time| match time {
+            0 => Event::Record(time, ()),
+            _ => Event::CompleteTo(time),
+        });
+        let calls = potok::from_events(source).map_async(|()| pending::<()>(), 2);
+        let wakes = wakes_per_turn("map_async with signals", calls, &taken);
+        assert!(!wakes.contains(&0), "{wakes:?}");
+    });
+}
+
 /// Nothing is left out here. The one who reads has to give way, whatever they do with the records.
 #[test]
 fn a_step_that_keeps_every_record() {
@@ -117,6 +148,10 @@ fn a_step_that_keeps_every_record() {
         let (source, taken) = endless(|x| x);
         let steps = source.pipeline().map(|x| x + 1).map(|x| x * 2);
         gives_way("a loop over events", steps.into_events(), &taken);
+
+        let (source, taken) = endless(|x| x);
+        let steps = source.pipeline().map_async(ready, 4);
+        gives_way("a loop over async calls", steps, &taken);
     });
 }
 

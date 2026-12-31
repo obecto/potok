@@ -2,8 +2,11 @@
 
 mod support;
 
+use std::future::ready;
 use std::task::Poll;
+use std::time::Duration;
 
+use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use potok::prelude::*;
 use potok::{Source, Window};
@@ -166,6 +169,10 @@ fn every_step_passes_the_time_on() {
     let checked = || input().try_map(Ok::<_, potok::Error>);
     assert_eq!(minutes(checked()), TO_130);
     assert_eq!(minutes(checked().on_error(|_| Ok(None))), TO_130);
+    let calls = || input().try_map_async(|x| ready(Ok::<_, potok::Error>(x)), 2);
+    assert_eq!(minutes(calls()), TO_130);
+    assert_eq!(minutes(calls().on_error(|_| Ok(None))), TO_130);
+    assert_eq!(minutes(input().map_async(ready, 2)), TO_130);
     assert_eq!(minutes(input().map(|x| [x]).flatten()), TO_130);
     assert_eq!(minutes(input().accumulate(0, |_, _| ())), TO_130);
     assert_eq!(minutes(input().chunks(2)), TO_130);
@@ -204,6 +211,7 @@ fn every_step_passes_the_time_on() {
     let cut = || seconds([5, 52]).window(10).accumulate((), |_, _| ());
     let expected = [(60, 1, false), (120, 1, false)];
     assert_eq!(minutes(cut().map(|_| ()).filter(|_| true)), expected);
+    assert_eq!(minutes(cut().map_async(ready, 9)), expected);
     let of_group = seconds([5, 52]).group_by(|_| (), 1).window(10);
     assert_eq!(minutes(of_group.accumulate((), |_, _| ())), expected);
     let session = seconds([5, 52]).session(10).accumulate((), |_, _| ());
@@ -421,6 +429,31 @@ fn an_early_end_after_a_buffer_does_not_depend_on_speed() {
     }
 }
 
+/// All records have been read when the first call is finished, but only two results come out.
+#[test]
+fn an_early_end_after_async_calls_does_not_count_what_was_read_ahead() {
+    let runtime = TestRuntime::new(0);
+    let call = |takes| {
+        let runtime = runtime.clone();
+        move |second: u64| {
+            runtime
+                .sleep(Duration::from_millis(takes))
+                .map(move |()| second)
+        }
+    };
+    for takes in [0, 5] {
+        let input = seconds([10, 20, 130]).map_async(call(takes), 9);
+        assert_eq!(minutes_with(&runtime, input.take(2)), [(60, 2, false)]);
+        // Here the result that ends the stream shows the time, and a signal does too.
+        let all = || stream::iter([10_u64, 130, 190]).keyed(|second| *second);
+        let input = all().map_async(call(takes), 9).take_while(|x| *x < 100);
+        assert_eq!(minutes_with(&runtime, input), TO_130);
+        let signal = potok::from_events(stream::iter([Record(10, 10), CompleteTo(130)]));
+        let input = signal.map_async(call(takes), 9);
+        assert_eq!(minutes_with(&runtime, input), TO_130);
+    }
+}
+
 #[test]
 fn the_second_stream_of_concat_decides() {
     assert_eq!(
@@ -553,6 +586,17 @@ fn a_stream_after_one_that_was_cut_short_does_not_change_its_windows() {
     assert_eq!(minutes(to_58().concat(nothing())), [first_minute]);
     let further = [(60, 4, true), (120, 0, true)];
     assert_eq!(minutes(to_58().concat(left_out(130))), further);
+
+    // Async calls that are still running when all of this has been read.
+    let runtime = TestRuntime::new(0);
+    let sleeper = runtime.clone();
+    let call = move |end| {
+        let sleep = sleeper.sleep(Duration::from_millis(5));
+        sleep.map(move |()| end)
+    };
+    let input = cut_short().concat(left_out(130)).map_async(call, 9);
+    let expected = [first_minute, (120, 1, true)];
+    assert_eq!(minutes_with(&runtime, input), expected);
 
     for seed in 0..100 {
         let runtime = TestRuntime::new(seed);

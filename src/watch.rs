@@ -168,5 +168,8 @@ pub struct BufferState {
     pub blocked: Option<Duration>,
     /// The key of the last record that the steps after the buffer have finished with, in its `Debug`
     /// form. `None` if there is no such record yet, or if the stream has no keys.
+    ///
+    /// They have finished with a record when they ask for the next one. A step such as `chunks` or
+    /// `map_async` can still hold it then.
     pub last_key: Option<String>,
 }

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
+use futures::FutureExt;
 use futures::stream::{self, TryStreamExt};
 use potok::prelude::*;
 use potok::{Boxed, Source, Unkeyed};
@@ -121,6 +122,9 @@ enum Op {
     LeaveOut(u64),
     KeepBelow(u64),
     FailAt(u64),
+    /// Up to so many calls at a time. How long one takes depends on the key.
+    MapAsync(usize),
+    FailAtAsync(usize, u64),
     Take(usize),
     TakeWhile(u64),
     TakeUntil(Other),
@@ -245,6 +249,17 @@ impl Chain {
         }
     }
 
+    /// A step with several answers. All of them have the same records and the same latest signal.
+    fn steps(
+        self,
+        stream: Pipeline<impl Source<Key = u64, Record = u64> + Send + 'static>,
+        models: impl Fn(&Model) -> Vec<Model> + 'static,
+    ) -> Self {
+        let is_sure = self.is_sure;
+        let chain = self.race(stream.boxed(), models);
+        Self { is_sure, ..chain }
+    }
+
     fn filter(mut self, keep: impl Fn(&u64) -> bool + Copy + Send + 'static) -> Self {
         let stream = std::mem::replace(&mut self.stream, no_records());
         self.step(stream.filter(keep), move |model| {
@@ -360,14 +375,16 @@ impl Op {
             }
             Op::FailAt(time) => {
                 let check = move |key| if key < time { Ok(key) } else { Err("too late") };
-                chain.step(stream.try_map(check), move |model| {
-                    let Some(failed) = model.first_record(|key| key >= time) else {
-                        return model.clone();
-                    };
-                    let Item { key, time, .. } = model.items[failed];
-                    let mut model = model.cut(failed);
-                    model.end = End::Failed(Some(key), Some(time));
-                    model
+                chain.step(stream.try_map(check), move |model| fail_at(model, time))
+            }
+            Op::MapAsync(count) => {
+                chain.steps(stream.map_async(slowly, count), some_signals_waited)
+            }
+            Op::FailAtAsync(count, time) => {
+                let check = move |key| if key < time { Ok(key) } else { Err("too late") };
+                let stream = stream.try_map_async(move |key| slowly(key).map(check), count);
+                chain.steps(stream, move |model| {
+                    some_signals_waited(&fail_at(model, time))
                 })
             }
             Op::Take(count) => chain.step(stream.take(count), move |model| {
@@ -516,6 +533,58 @@ fn no_records() -> Stream {
 fn failed(model: Model) -> Model {
     let end = End::Failed(None, model.end.time());
     Model { end, ..model }
+}
+
+/// Gives the key back, but later calls can be faster.
+fn slowly(key: u64) -> impl Future<Output = u64> + Send {
+    let mut pending = key * 7 % 5;
+    std::future::poll_fn(move |cx| {
+        if pending == 0 {
+            return Poll::Ready(key);
+        }
+        pending -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+}
+
+/// Of the signals between two records, some of the first ones can wait for the call before them. Then
+/// only the latest of these goes on. How many wait depends on the speed. This can be seen only when a
+/// later step fails with a window that this signal ends: what an earlier signal would have ended before
+/// is missing then.
+fn some_signals_waited(model: &Model) -> Vec<Model> {
+    let is_signal = |item: &&Item| item.kind == Kind::Signal;
+    let mut all: Vec<Vec<Item>> = vec![vec![]];
+    let mut rest = &model.items[..];
+    let mut had_record = false;
+    while !rest.is_empty() {
+        let (signals, after) = rest.split_at(rest.iter().take_while(is_signal).count());
+        let choices = if had_record { signals.len().max(1) } else { 1 };
+        all = (1..=choices)
+            .flat_map(|waited| {
+                let (waited, others) = signals.split_at(waited.min(signals.len()));
+                let latest = waited.iter().max_by_key(|item| item.key);
+                let next = latest.into_iter().chain(others).chain(after.first());
+                let next: Vec<_> = next.copied().collect();
+                all.iter().map(move |items| [&items[..], &next].concat())
+            })
+            .collect();
+        had_record = true;
+        rest = after.get(1..).unwrap_or_default();
+    }
+    let models = all.into_iter().map(|items| Model { items, ..*model });
+    models.collect()
+}
+
+/// The first record from this time on is an error.
+fn fail_at(model: &Model, time: u64) -> Model {
+    let Some(failed) = model.first_record(|key| key >= time) else {
+        return model.clone();
+    };
+    let Item { key, time, .. } = model.items[failed];
+    let mut model = model.cut(failed);
+    model.end = End::Failed(Some(key), Some(time));
+    model
 }
 
 /// Reads the first record like this one, and ends the stream before it.
@@ -857,6 +926,8 @@ fn ops() -> impl Strategy<Value = Op> {
         1 => (0..4_u64).prop_map(Op::LeaveOut),
         3 => (0..60_u64).prop_map(Op::KeepBelow),
         1 => (0..60_u64).prop_map(Op::FailAt),
+        3 => (1..5_usize).prop_map(Op::MapAsync),
+        1 => (1..5_usize, 0..60_u64).prop_map(|(count, time)| Op::FailAtAsync(count, time)),
         1 => (0..8_usize).prop_map(Op::Take),
         1 => (0..60_u64).prop_map(Op::TakeWhile),
         2 => others().prop_map(Op::TakeUntil),
@@ -876,17 +947,22 @@ fn ops() -> impl Strategy<Value = Op> {
 
 /// One step, or several in a row that seldom meet by chance: a window that ends by a signal from a
 /// buffer, and a step that fails with it while another stream goes on. Or a graph that holds a signal
-/// and cuts a window short when it ends, and another stream after it.
+/// and cuts a window short when it ends, and another stream after it. Or async calls that have read this
+/// other stream before the windows of the first one come out.
 fn some_ops() -> impl Strategy<Value = Vec<Op>> {
+    let ahead = prop_oneof![
+        (1..5_usize).prop_map(Op::Buffer),
+        (1..5_usize).prop_map(Op::MapAsync),
+    ];
     let failure = (
-        1..5_usize,
+        ahead,
         5..30_u64,
         0..15_u64,
         inputs(),
         5..20_u64,
         any::<bool>(),
     );
-    let failure = failure.prop_map(|(size, length, time, input, cut, is_left)| {
+    let failure = failure.prop_map(|(ahead, length, time, input, cut, is_left)| {
         let (groups, step) = (1, length);
         let windows = Op::Windows {
             groups,
@@ -898,7 +974,7 @@ fn some_ops() -> impl Strategy<Value = Vec<Op>> {
             cut: Some(cut),
             is_left,
         };
-        vec![Op::Buffer(size), windows, Op::FailAt(time), merge]
+        vec![ahead, windows, Op::FailAt(time), merge]
     });
     let next = (1..4_usize, 5..150_u64, inputs(), cuts());
     let next = next.prop_map(|(size, length, second, cut)| {
@@ -913,7 +989,26 @@ fn some_ops() -> impl Strategy<Value = Vec<Op>> {
             },
         ]
     });
-    prop_oneof![8 => ops().prop_map(|op| vec![op]), 2 => failure, 1 => next]
+    let calls = (5..30_u64, 1..=10_u64, inputs(), any::<bool>(), 2..6_usize);
+    let calls = calls.prop_map(|(length, step, second, is_kept, count)| {
+        let windows = Op::Windows {
+            groups: 1,
+            length,
+            step: step.min(length),
+        };
+        let concat = Op::Concat {
+            second,
+            cut: None,
+            is_kept,
+        };
+        vec![windows, concat, Op::MapAsync(count)]
+    });
+    prop_oneof![
+        8 => ops().prop_map(|op| vec![op]),
+        2 => failure,
+        1 => next,
+        1 => calls,
+    ]
 }
 
 /// The chain, merged with a record at 0, then a `filter` that leaves out what is not below the limit.

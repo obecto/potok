@@ -44,6 +44,7 @@ mod graph;
 mod group;
 mod join;
 mod list;
+mod map_async;
 mod merge;
 mod pipeline;
 mod runtime;
@@ -60,6 +61,7 @@ pub use function::{Out, stream};
 pub use graph::{CanFail, GroupHandle, Handle, SessionHandle, WindowHandle};
 pub use group::Groups;
 pub use list::{MergeList, UnionList, merge, union};
+pub use map_async::TryMapAsync;
 pub use pipeline::{Boxed, Input, IntoPipeline, Pipeline, TryMap, from_events, try_from_events};
 pub use runtime::Runtime;
 #[cfg(feature = "tokio")]

@@ -47,6 +47,9 @@ fn every_operator_is_listed_after_its_inputs() {
     let chain = one()
         .map(|x| x)
         .try_map(Ok::<_, potok::Error>)
+        .map_async(std::future::ready, 2)
+        .try_map_async(|x| std::future::ready(Ok::<_, potok::Error>(x)), 2)
+        .on_error(|_| Ok(None))
         .filter(|_| true)
         .accumulate(0, |sum, x| *sum += x)
         .map(|x| [x])
@@ -65,6 +68,8 @@ fn every_operator_is_listed_after_its_inputs() {
             "pipeline",
             "map",
             "try_map",
+            "map_async",
+            "try_map_async",
             "filter",
             "accumulate",
             "map",

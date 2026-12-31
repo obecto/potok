@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 24 · 31 December 2026**
+**Draft 25 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -164,6 +164,17 @@ Operators marked with ● form the core.
 
 The calls of `map_async` run in the task that reads the pipeline, so they go on only while it is read. A
 `buffer` after the step keeps them going while the reader is busy.
+
+Calls start in the order of the records, and the results come out in that order too. A finished result that
+waits for an earlier one still counts as one of the `n`, so a single slow call can hold back the start of new
+ones. A result does not wait for more input: it comes out once it and all before it are finished. A
+`CompleteTo`, an error of the input and its end keep their place behind the records before them. If several
+signals wait next to each other, only the latest goes on.
+
+A call that is still running when the stream ends early or is dropped is dropped too. This happens after an
+error, or when a later step such as `take` needs no more. What such a call has already done, for example a
+write to a database, stays done, and the rest does not happen. A call may also have finished for a record
+whose result never comes out.
 
 ### Select
 
@@ -390,7 +401,9 @@ have given fewer, if a chunk in another branch held back a signal.
 
 Steps that give records another place in time or read another stream are not available: `sort_by_time`,
 `join_as_of`, `join_within` and the steps under [Pace](#pace). `group_by` has no `idle`, `chunks`, `window` or
-`session` there. Groups that need them come before the graph.
+`session` there. Groups that need them come before the graph. `map_async` and `try_map_async` are not
+available there either, because a graph finishes one record before it takes the next. They come before or
+after the graph.
 
 **When the input ends**, the windows that are still open end in the order of their ends, in all branches
 together. A chunk that is still filling goes on as soon as nothing before it can add to it any more: at once,
@@ -485,8 +498,9 @@ way has left it out, for example `filter`.
 - **The input begins where its time is set**: at `keyed`, `sort_by_time` or `from_events`. What a step before
   that has left out is not known.
 - **If a step ends the stream early**, such as `take`, only the records and signals that reached this step
-  count. For `take_while`, this includes the record at which it stops. What a `buffer` has read ahead does not
-  count, and neither does what an earlier step has left out since. Otherwise the result could depend on speed.
+  count. For `take_while`, this includes the record at which it stops. What a `buffer` or `map_async` has read
+  ahead does not count, and neither does what an earlier step has left out since. Otherwise the result could
+  depend on speed.
 - **When streams are combined**, `merge` and `join_within` count the input that came furthest. `join_as_of`,
   `with_latest_from` and `zip_latest` count the main input. `concat` counts the second input. What the first one
   has given counts as well, because the second one cannot go back behind it. What was left out of the first one
@@ -608,6 +622,10 @@ the pauses of `retry`. It never decides which records come out or what they cont
   result, skip the record or stop with an error. The stream then goes on with the next record. It handles only the
   errors of that step, also inside a graph. The failed record itself has moved into the step. If `g` needs it,
   the step can put it into its error.
+- **A failed call of `try_map_async` waits for its place.** The results before it come out first, and
+  `on_error` gets the errors in the order of the records. With `on_error`, new calls go on starting in the
+  meantime. Without it, none starts after a failure. If the error ends the stream, the calls for later records
+  are dropped, even if they have already started.
 - **An error that ended an input is final.** An input that can go on after a failure gives `Result`s as its records.
   `try_map(|r| r).on_error(g)` then handles them.
 - **`retry` repeats an async call** with a limit and a pause that the program chooses.
@@ -615,7 +633,8 @@ the pauses of `retry`. It never decides which records come out or what they cont
   that the end of the input cut short are marked as not complete.
 - **When an error ends the stream**, unfinished windows, sessions and chunks are not sent, because they would look
   like results. `sort_by_time` still sends the records it holds, because each of them is whole.
-- **When a stream is dropped**, the tasks that potok started for it stop.
+- **When a stream is dropped**, the tasks that potok started for it stop, and so do the calls of `map_async`
+  and `try_map_async`.
 
 ## 9. Acceptance checks
 
@@ -630,6 +649,8 @@ An operator is finished when it passes the checks that apply to it.
 | A record that goes back in time | The error names the input and both keys. |
 | Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. In a chain, there is one exception, which follows from the last paragraph of [Inside a graph](#inside-a-graph). |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
+| Async calls that finish in another order | The results and errors come in the order of the records, with their keys. Signals stay behind the records before them. Never more than `n` records are inside the step, also when the first call is the slowest. |
+| A stream that ends while calls are running | The calls are dropped, both after an error and after a drop. Without `on_error`, no call starts after a failure. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |
 | Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All arrive in order. |
@@ -652,6 +673,7 @@ An operator is finished when it passes the checks that apply to it.
 | How does an input say that a time is complete? | With `CompleteTo(t)` inside the stream. | It keeps its place among the records. |
 | What happens to a record that goes back in time? | It is an error. Sorting is a separate step with a limit. | Other operators can rely on the order, and no data disappears unnoticed. |
 | Which errors can be handled? | Those of a function that failed for one record. | The steps before it are intact, so the stream can go on. |
+| When does the error of an async call come out? | In the place of its record. | The result does not depend on which call finishes first. |
 | How does a program go on after a restart? | It reads stored input again from an earlier point. | Operators that work by time give the same results again, and all of them can stay simple. |
 | Does an empty period give a window? | Only if the program asks for it. | A long gap would otherwise bring many results that nobody expects. |
 | What limits a window? | A capacity, or a running value instead of records. | A period of time says nothing about how much comes in it. |

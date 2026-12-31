@@ -241,3 +241,20 @@ async fn now_uses_the_clock_of_tokio() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(TokioRuntime.now() - start, Duration::from_secs(3));
 }
+
+/// The timers of Tokio wake the calls, also in a task that moves between threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_calls_wait_for_tokio() {
+    let numbers = stream::iter(0..200_u64).keyed(|x| *x);
+    let calls = numbers.map_async(
+        |x| async move {
+            tokio::time::sleep(Duration::from_millis(x * 7 % 5)).await;
+            x * 2
+        },
+        16,
+    );
+    let calls = calls.buffer(4).try_collect::<Vec<_>>();
+    let results = tokio::time::timeout(Duration::from_secs(10), tokio::spawn(calls));
+    let results = results.await.expect("no wake-up is lost").unwrap().unwrap();
+    assert_eq!(results, (0..200).map(|x| x * 2).collect::<Vec<_>>());
+}

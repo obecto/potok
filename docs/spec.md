@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 25 · 31 December 2026**
+**Draft 26 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -142,8 +142,9 @@ must go on while the reader is busy, such as filling a buffer or running steps i
 separate tasks. potok starts them through a small `Runtime` trait with three abilities: start a task, sleep
 and tell the time for measuring how long something waits. An adapter for Tokio comes as an optional feature.
 
-An operator that starts tasks has two forms. The short one, such as `buffer(n)`, uses Tokio and comes with
-that feature. The one that ends in `_on`, such as `buffer_on(n, runtime)`, works with any runtime.
+Whatever needs a runtime has two forms. The short one, such as `buffer(n)` or `retry`, uses Tokio and comes
+with that feature. The one that ends in `_on`, such as `buffer_on(n, runtime)` or `retry_on`, takes the
+runtime as its last argument and works with any.
 
 ## 3. Operators
 
@@ -632,7 +633,27 @@ the pauses of `retry`. It never decides which records come out or what they cont
   are dropped, even if they have already started.
 - **An error that ended an input is final.** An input that can go on after a failure gives `Result`s as its records.
   `try_map(|r| r).on_error(g)` then handles them.
-- **`retry` repeats an async call** with a limit and a pause that the program chooses.
+- **`retry` repeats an async call** with a limit and a pause that the program chooses. It is a function around
+  the call, so it works in `try_map_async` and in a function of `stream` alike:
+
+  ```rust
+  let customers = orders.try_map_async(
+      |order| {
+          retry(
+              5,
+              move || find_customer(order.clone()),
+              |error, failed| error.is_busy().then(|| SECOND * failed),
+          )
+      },
+      8,
+  );
+  ```
+
+  The limit counts all calls, also the first. After a failure, the last function gets the error and the number
+  of calls that have failed so far. It gives the pause before the next call, or `None` to stop at once. A
+  constant pause is `|_, _| Some(SECOND)`. After the last call there is no pause, and its error is the result.
+  `on_error` therefore sees only that one. A call that is repeated may run its effects more than once. While
+  it pauses, it keeps its place among the `n` of `try_map_async`.
 - **When an input ends**, operators send what they still hold, such as the last window, and then end too. Windows
   that the end of the input cut short are marked as not complete.
 - **When an error ends the stream**, unfinished windows, sessions and chunks are not sent, because they would look
@@ -655,6 +676,7 @@ An operator is finished when it passes the checks that apply to it.
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
 | Async calls that finish in another order | The results and errors come in the order of the records, with their keys. Signals stay behind the records before them, and all of them go on. The events are the same, however long the calls take, also if a later step fails. Never more than `n` records and `n` signals are inside the step, also when the first call is the slowest. |
 | A stream that ends while calls are running | The calls are dropped, both after an error and after a drop. Without `on_error`, no call starts after a failure. |
+| A call that fails and is repeated | The number of calls and the pauses are the chosen ones, with a test runtime. There is no pause after the last failure. Dropping the stream in a pause stops the repeating. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |
 | Fast source, slow reader | The number of waiting records stays within the capacities plus the records being processed. All arrive in order. |

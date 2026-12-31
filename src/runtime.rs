@@ -4,8 +4,8 @@ use futures_util::future::BoxFuture;
 
 /// What potok needs from an async runtime.
 ///
-/// Implement it for the runtime of the program and pass it to the operators that start tasks. The
-/// `tokio` feature has an implementation for Tokio.
+/// Implement it for the runtime of the program and pass it to the operators that start tasks and to
+/// [`retry_on`](crate::retry_on). The `tokio` feature has an implementation for Tokio.
 ///
 /// The tasks and every [`Watch`](crate::Watch) of the pipeline keep the value, so it should be a
 /// handle to the runtime and not the runtime itself.
@@ -29,7 +29,7 @@ pub trait Runtime: Send + Sync + 'static {
 
 /// Runs the tasks of potok on the Tokio runtime from which the pipeline is read.
 ///
-/// Reading a pipeline outside a Tokio runtime panics once it has a task to start.
+/// Reading a pipeline outside a Tokio runtime panics once it has a task to start or pauses in `retry`.
 ///
 /// If a test pauses the clock of Tokio, only code that runs in the context of that runtime sees the
 /// paused time. Call [`Pipeline::watch`](crate::Pipeline::watch) and

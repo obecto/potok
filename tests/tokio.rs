@@ -258,3 +258,18 @@ async fn async_calls_wait_for_tokio() {
     let results = results.await.expect("no wake-up is lost").unwrap().unwrap();
     assert_eq!(results, (0..200).map(|x| x * 2).collect::<Vec<_>>());
 }
+
+/// The clock of Tokio moves only when nothing else can go on, so the test does not wait for real.
+#[tokio::test(start_paused = true)]
+async fn retry_pauses_on_tokio() {
+    const SECOND: Duration = Duration::from_secs(1);
+    let start = tokio::time::Instant::now();
+    let mut calls = 0;
+    let call = || {
+        calls += 1;
+        std::future::ready(if calls == 3 { Ok(calls) } else { Err("busy") })
+    };
+    let result = potok::retry(5, call, |_, failed| Some(SECOND * failed)).await;
+    assert_eq!(result, Ok(3));
+    assert_eq!(start.elapsed(), SECOND * 3);
+}

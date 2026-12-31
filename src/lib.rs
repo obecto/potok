@@ -30,8 +30,8 @@
 //!
 //! # Features
 //!
-//! - `tokio`: an implementation of [`Runtime`] for Tokio, and `buffer`, which uses it. Without this
-//!   feature potok does not depend on any runtime.
+//! - `tokio`: an implementation of [`Runtime`] for Tokio, and `buffer` and `retry`, which use it.
+//!   Without this feature potok does not depend on any runtime.
 
 mod buffer;
 mod chunks;
@@ -47,6 +47,7 @@ mod list;
 mod map_async;
 mod merge;
 mod pipeline;
+mod retry;
 mod runtime;
 mod select;
 mod sort;
@@ -63,6 +64,9 @@ pub use group::Groups;
 pub use list::{MergeList, UnionList, merge, union};
 pub use map_async::TryMapAsync;
 pub use pipeline::{Boxed, Input, IntoPipeline, Pipeline, TryMap, from_events, try_from_events};
+#[cfg(feature = "tokio")]
+pub use retry::retry;
+pub use retry::retry_on;
 pub use runtime::Runtime;
 #[cfg(feature = "tokio")]
 pub use runtime::TokioRuntime;

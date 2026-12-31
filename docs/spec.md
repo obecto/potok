@@ -168,8 +168,10 @@ The calls of `map_async` run in the task that reads the pipeline, so they go on 
 Calls start in the order of the records, and the results come out in that order too. A finished result that
 waits for an earlier one still counts as one of the `n`, so a single slow call can hold back the start of new
 ones. A result does not wait for more input: it comes out once it and all before it are finished. A
-`CompleteTo`, an error of the input and its end keep their place behind the records before them. If several
-signals wait next to each other, only the latest goes on.
+`CompleteTo`, an error of the input and its end keep their place behind the records before them. Up to `n`
+signals can wait there as well, in addition to the records. All of them go on, so the results do not depend on
+how long the calls take. When `n` signals wait, the step reads on only after some of them have gone on, so
+many signals between two records can also hold back new calls.
 
 A call that is still running when the stream ends early or is dropped is dropped too. This happens after an
 error, or when a later step such as `take` needs no more. What such a call has already done, for example a
@@ -566,8 +568,9 @@ the readers.
 
 `watch()` gives a handle that can be used from another task while the pipeline runs. At any moment it shows the
 capacity and fill level of every buffer, how long sending has been blocked and the key of the last processed
-record. Steps are listed from the inputs to the output, with their operator and their place in the program.
-potok also names what the others are waiting for:
+record. A record counts as processed when the next one is asked for. A step such as `chunks` or `map_async`
+can still hold it then. Steps are listed from the inputs to the output, with their operator and their place in
+the program. potok also names what the others are waiting for:
 
 - **a slow step**: the one that reads from the last full buffer on the way to the output
 - **a slow reader**, if the output itself is full
@@ -649,7 +652,7 @@ An operator is finished when it passes the checks that apply to it.
 | A record that goes back in time | The error names the input and both keys. |
 | Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. In a chain, there is one exception, which follows from the last paragraph of [Inside a graph](#inside-a-graph). |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
-| Async calls that finish in another order | The results and errors come in the order of the records, with their keys. Signals stay behind the records before them. Never more than `n` records are inside the step, also when the first call is the slowest. |
+| Async calls that finish in another order | The results and errors come in the order of the records, with their keys. Signals stay behind the records before them, and all of them go on. The events are the same, however long the calls take, also if a later step fails. Never more than `n` records and `n` signals are inside the step, also when the first call is the slowest. |
 | A stream that ends while calls are running | The calls are dropped, both after an error and after a drop. Without `on_error`, no call starts after a failure. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |

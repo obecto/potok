@@ -249,17 +249,6 @@ impl Chain {
         }
     }
 
-    /// A step with several answers. All of them have the same records and the same latest signal.
-    fn steps(
-        self,
-        stream: Pipeline<impl Source<Key = u64, Record = u64> + Send + 'static>,
-        models: impl Fn(&Model) -> Vec<Model> + 'static,
-    ) -> Self {
-        let is_sure = self.is_sure;
-        let chain = self.race(stream.boxed(), models);
-        Self { is_sure, ..chain }
-    }
-
     fn filter(mut self, keep: impl Fn(&u64) -> bool + Copy + Send + 'static) -> Self {
         let stream = std::mem::replace(&mut self.stream, no_records());
         self.step(stream.filter(keep), move |model| {
@@ -377,15 +366,11 @@ impl Op {
                 let check = move |key| if key < time { Ok(key) } else { Err("too late") };
                 chain.step(stream.try_map(check), move |model| fail_at(model, time))
             }
-            Op::MapAsync(count) => {
-                chain.steps(stream.map_async(slowly, count), some_signals_waited)
-            }
+            Op::MapAsync(count) => chain.step(stream.map_async(slowly, count), Model::clone),
             Op::FailAtAsync(count, time) => {
                 let check = move |key| if key < time { Ok(key) } else { Err("too late") };
                 let stream = stream.try_map_async(move |key| slowly(key).map(check), count);
-                chain.steps(stream, move |model| {
-                    some_signals_waited(&fail_at(model, time))
-                })
+                chain.step(stream, move |model| fail_at(model, time))
             }
             Op::Take(count) => chain.step(stream.take(count), move |model| {
                 let end = model.after_records(count);
@@ -546,34 +531,6 @@ fn slowly(key: u64) -> impl Future<Output = u64> + Send {
         cx.waker().wake_by_ref();
         Poll::Pending
     })
-}
-
-/// Of the signals between two records, some of the first ones can wait for the call before them. Then
-/// only the latest of these goes on. How many wait depends on the speed. This can be seen only when a
-/// later step fails with a window that this signal ends: what an earlier signal would have ended before
-/// is missing then.
-fn some_signals_waited(model: &Model) -> Vec<Model> {
-    let is_signal = |item: &&Item| item.kind == Kind::Signal;
-    let mut all: Vec<Vec<Item>> = vec![vec![]];
-    let mut rest = &model.items[..];
-    let mut had_record = false;
-    while !rest.is_empty() {
-        let (signals, after) = rest.split_at(rest.iter().take_while(is_signal).count());
-        let choices = if had_record { signals.len().max(1) } else { 1 };
-        all = (1..=choices)
-            .flat_map(|waited| {
-                let (waited, others) = signals.split_at(waited.min(signals.len()));
-                let latest = waited.iter().max_by_key(|item| item.key);
-                let next = latest.into_iter().chain(others).chain(after.first());
-                let next: Vec<_> = next.copied().collect();
-                all.iter().map(move |items| [&items[..], &next].concat())
-            })
-            .collect();
-        had_record = true;
-        rest = after.get(1..).unwrap_or_default();
-    }
-    let models = all.into_iter().map(|items| Model { items, ..*model });
-    models.collect()
 }
 
 /// The first record from this time on is an error.

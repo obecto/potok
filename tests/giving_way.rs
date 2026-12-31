@@ -131,7 +131,7 @@ fn async_calls_that_hold_everything_back() {
             0 => Event::Record(time, ()),
             _ => Event::CompleteTo(time),
         });
-        let calls = potok::from_events(source).map_async(|()| pending::<()>(), 2);
+        let calls = potok::from_events(source).map_async(|()| pending::<()>(), usize::MAX);
         let wakes = wakes_per_turn("map_async with signals", calls, &taken);
         assert!(!wakes.contains(&0), "{wakes:?}");
     });

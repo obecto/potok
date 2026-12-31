@@ -30,6 +30,9 @@ where
     /// as soon as it and all before it are finished. A finished result that waits for an earlier one
     /// still counts as one of the `count`, so a single slow call can hold back the start of new ones.
     ///
+    /// Signals keep their place behind the records before them, and all of them go on. Up to `count` of
+    /// them can wait there as well. The step then reads on only after some of them have gone on.
+    ///
     /// ```
     /// use futures::TryStreamExt;
     /// use potok::prelude::*;
@@ -122,10 +125,11 @@ where
             f,
             count,
             places: VecDeque::new(),
+            records: 0,
+            signals: 0,
             first: 0,
             calls: FuturesUnordered::new(),
             has_failed: false,
-            signal: None,
             error: None,
             last_time: None,
             turn: Turn::default(),
@@ -139,15 +143,17 @@ pub struct TryMapAsync<S, K, F, C: Future> {
     source: Fused<S>,
     f: F,
     count: usize,
-    /// The records inside the step, in their order. There are at most `count`.
+    /// The records and signals inside the step, in their order.
     places: VecDeque<Place<K, C::Output>>,
+    /// How many of the places are records, at most `count`.
+    records: usize,
+    /// How many of the places are signals, also at most `count`.
+    signals: usize,
     /// The number of the first place, counted from the start of the stream.
     first: u64,
     /// The running calls, each with the number of its place.
     calls: Calls<C>,
     has_failed: bool,
-    /// A signal with no record before it any more. It goes on next.
-    signal: Option<K>,
     /// The error of the input. It goes on after the last place.
     error: Option<Error>,
     /// How far the input had come with the last item that went on. It has come further by now.
@@ -158,14 +164,15 @@ pub struct TryMapAsync<S, K, F, C: Future> {
 
 type Calls<C> = FuturesUnordered<Join<Ready<u64>, Pin<Box<C>>>>;
 
-struct Place<K, R> {
-    key: K,
-    /// How far the input had come with this record.
-    time: Option<K>,
-    /// `None` while the call is running.
-    result: Option<R>,
-    /// The latest signal between this record and the next one.
-    signal: Option<K>,
+enum Place<K, R> {
+    Record {
+        key: K,
+        /// How far the input had come with this record.
+        time: Option<K>,
+        /// `None` while the call is running.
+        result: Option<R>,
+    },
+    Signal(K),
 }
 
 impl<S, K, F, C: Future> Unpin for TryMapAsync<S, K, F, C> {}
@@ -187,25 +194,31 @@ where
         mut on_error: impl FnMut(Step, &K, E) -> Result<Option<U>, Error>,
     ) -> Poll<Option<EventResult<K, U>>> {
         loop {
-            if let Some(key) = self.signal.take() {
-                keep_later(&mut self.last_time, key.clone());
-                return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
-            }
             while let Poll::Ready(Some((number, result))) = self.calls.poll_next_unpin(cx) {
                 self.has_failed |= result.is_err();
-                self.places[(number - self.first) as usize].result = Some(result);
-            }
-            if let Some((key, result)) = self.take_finished() {
-                match result.map(Some).or_else(|e| on_error(self.step, &key, e)) {
-                    Ok(Some(value)) => return Poll::Ready(Some(Ok(Event::Record(key, value)))),
-                    Ok(None) => {
-                        ready!(self.turn.poll_go_on(cx));
-                        continue;
-                    }
-                    Err(error) => return Poll::Ready(Some(Err(error.at_key(&key)))),
+                match &mut self.places[(number - self.first) as usize] {
+                    Place::Record { result: place, .. } => *place = Some(result),
+                    Place::Signal(_) => unreachable!("only a record has a call"),
                 }
             }
-            if self.places.len() == self.count || (self.has_failed && !goes_on) {
+            match self.take_first() {
+                Some(Event::CompleteTo(key)) => {
+                    return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
+                }
+                Some(Event::Record(key, result)) => {
+                    match result.map(Some).or_else(|e| on_error(self.step, &key, e)) {
+                        Ok(Some(value)) => return Poll::Ready(Some(Ok(Event::Record(key, value)))),
+                        Ok(None) => {
+                            ready!(self.turn.poll_go_on(cx));
+                            continue;
+                        }
+                        Err(error) => return Poll::Ready(Some(Err(error.at_key(&key)))),
+                    }
+                }
+                None => {}
+            }
+            let is_full = self.records == self.count || self.signals == self.count;
+            if is_full || (self.has_failed && !goes_on) {
                 return Poll::Pending;
             }
             if !self.places.is_empty() {
@@ -213,10 +226,10 @@ where
             }
             match ready!(self.source.poll_next_unpin(cx)) {
                 Some(Ok(Event::Record(key, value))) => self.start(key, value, cx),
-                Some(Ok(Event::CompleteTo(key))) => match self.places.back_mut() {
-                    Some(place) => keep_later(&mut place.signal, key),
-                    None => self.signal = Some(key),
-                },
+                Some(Ok(Event::CompleteTo(key))) => {
+                    self.places.push_back(Place::Signal(key));
+                    self.signals += 1;
+                }
                 Some(Err(error)) => self.error = Some(error),
                 // The input has ended. An error that ended it has waited for the last place.
                 None if self.places.is_empty() => {
@@ -243,24 +256,31 @@ where
             }
         };
         self.has_failed |= matches!(result, Some(Err(_)));
-        self.places.push_back(Place {
-            key,
-            time,
-            result,
-            signal: None,
-        });
+        self.places.push_back(Place::Record { key, time, result });
+        self.records += 1;
     }
 
-    /// Takes the first record out if its call is finished.
-    fn take_finished(&mut self) -> Option<(K, Result<U, E>)> {
-        let result = self.places.front_mut()?.result.take()?;
+    /// Takes out what is first, unless it is a record whose call is still running.
+    fn take_first(&mut self) -> Option<Event<K, Result<U, E>>> {
+        if let Place::Record { result: None, .. } = self.places.front()? {
+            return None;
+        }
         let place = self.places.pop_front()?;
         self.first += 1;
-        self.signal = place.signal;
-        if let Some(time) = place.time {
-            keep_later(&mut self.last_time, time);
+        match place {
+            Place::Record { key, time, result } => {
+                self.records -= 1;
+                if let Some(time) = time {
+                    keep_later(&mut self.last_time, time);
+                }
+                Some(Event::Record(key, result?))
+            }
+            Place::Signal(key) => {
+                self.signals -= 1;
+                keep_later(&mut self.last_time, key.clone());
+                Some(Event::CompleteTo(key))
+            }
         }
-        Some((place.key, result))
     }
 }
 

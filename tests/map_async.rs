@@ -4,6 +4,7 @@ mod support;
 
 use std::error::Error as _;
 use std::future::{pending, ready};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -164,26 +165,115 @@ fn signals_wait_behind_the_records_before_them() {
     let events = [
         CompleteTo(1),
         CompleteTo(2),
+        CompleteTo(3),
         Record(5, 5),
         CompleteTo(6),
-        CompleteTo(8),
-        CompleteTo(7),
         Record(9, 9),
         CompleteTo(10),
+        Record(11, 11),
     ];
     let mut results = quiet(events.to_vec())
-        .try_map_async(move |key| start.start(key), 2)
+        .try_map_async(move |key| start.start(key), 3)
         .into_events();
-    // Nothing is before the first two.
-    let first = [Some(Ok(CompleteTo(1))), Some(Ok(CompleteTo(2)))];
+    // Nothing is before the first ones, so they do not wait.
+    let first = [1, 2, 3].map(|key| Some(Ok(CompleteTo(key))));
     assert_eq!(now(&mut results), first);
-    // They take no places: the record after them is inside, although there is only room for two.
-    assert_eq!(calls.started(), [5, 9]);
+    // The others take no places of the records: all three are inside.
+    assert_eq!(calls.started(), [5, 9, 11]);
     calls.finish(9, Ok(90));
     assert_eq!(now(&mut results), []);
     calls.finish(5, Ok(50));
-    let rest = [Record(5, 50), CompleteTo(8), Record(9, 90), CompleteTo(10)];
+    let rest = [Record(5, 50), CompleteTo(6), Record(9, 90), CompleteTo(10)];
     assert_eq!(now(&mut results), rest.map(|event| Some(Ok(event))));
+}
+
+/// All of them go on, also an old one. While as many wait as there can be calls, nothing is read.
+#[test]
+fn signals_that_wait_can_hold_back_new_calls() {
+    let calls = Calls::default();
+    let start = calls.clone();
+    let events = [
+        Record(1, 1),
+        CompleteTo(2),
+        CompleteTo(4),
+        CompleteTo(3),
+        Record(5, 5),
+        CompleteTo(6),
+        Record(7, 7),
+        CompleteTo(8),
+        Record(9, 9),
+    ];
+    let mut results = quiet(events.to_vec())
+        .try_map_async(move |key| start.start(key), 3)
+        .into_events();
+    assert_eq!(now(&mut results), []);
+    assert_eq!(calls.started(), [1]);
+    calls.finish(1, Ok(10));
+    let first = [Record(1, 10), CompleteTo(2), CompleteTo(4), CompleteTo(3)];
+    assert_eq!(now(&mut results), first.map(|event| Some(Ok(event))));
+    // The three have made room for the next two.
+    assert_eq!(calls.started(), [1, 5, 7, 9]);
+}
+
+/// The window that ends at 30 fails. The one before it is complete by the signal for 25, which waits
+/// behind a slow call together with the next signal.
+#[test]
+fn what_comes_before_a_later_error_does_not_depend_on_speed() {
+    for takes in [0, 5] {
+        let runtime = TestRuntime::new(0);
+        let sleeper = runtime.clone();
+        let events = [Record(5, 5), Record(22, 22), CompleteTo(25), CompleteTo(31)];
+        let calls = numbers(events).map_async(
+            move |key: u64| {
+                sleeper
+                    .sleep(Duration::from_millis(takes))
+                    .map(move |()| key)
+            },
+            4,
+        );
+        let windows = calls.window(10).accumulate(0, |n, _| *n += 1);
+        let windows = windows.try_map(|window| match window.end {
+            30 => Err("broken"),
+            end => Ok(end),
+        });
+        let mut windows = windows.window(20).accumulate(0, |n, _| *n += 1);
+        let (first, second) = runtime.run(async { (windows.next().await, windows.next().await) });
+        let first = first.unwrap().unwrap();
+        assert_eq!((first.start, first.end), (0, 20), "{takes} ms");
+        assert!(first.is_complete);
+        assert_eq!(second.unwrap().unwrap_err().step().operator, "try_map");
+    }
+}
+
+/// It reaches the one who reads, and the other calls are dropped with the stream.
+#[test]
+fn a_call_that_panics_stops_the_reader() {
+    for at_once in [false, true] {
+        let calls = Calls::default();
+        let start = calls.clone();
+        let results = records(1..=9).map_async(
+            move |key| {
+                let call = start.start(key);
+                async move {
+                    assert!(!(at_once && key == 2), "broken call");
+                    call.await.expect("broken call")
+                }
+            },
+            3,
+        );
+        let mut reader = Box::pin(results.collect::<Vec<_>>());
+        if !at_once {
+            assert!(reader.as_mut().now_or_never().is_none());
+            assert_eq!(calls.running(), [1, 2, 3]);
+            calls.finish(2, Err("broken"));
+        }
+        let read = AssertUnwindSafe(|| reader.now_or_never());
+        let panic = catch_unwind(read).expect_err("the panic goes on");
+        let text = panic.downcast_ref::<String>().map(String::as_str);
+        let text = text.or(panic.downcast_ref::<&str>().copied()).unwrap();
+        assert!(text.starts_with("broken call"), "{text}");
+        assert_eq!(calls.running(), []);
+    }
 }
 
 #[test]
@@ -484,25 +574,23 @@ fn value(key: u64) -> u64 {
 
 /// Goes through the input once. The reader always reads, so everything happens as early as it can.
 ///
-/// - The next event is asked for when the last one has been read and there is room: the record that
-///   is `count` places before is out.
+/// - The next event is asked for when the last one has been read and there is room: of the records and
+///   of the signals, the one that is `count` places before is out.
 /// - A result comes out when its call is finished and the one before it is out. That goes before
 ///   anything new that is read at the same moment.
 fn expected(input: &Input, count: usize, has_handler: bool, stop_after: Option<usize>) -> Seen {
     let mut seen = Seen::default();
-    // When each record leaves the step.
-    let mut out: Vec<u64> = vec![];
+    // When each record and each signal leaves the step.
+    let (mut out, mut signals_out) = (vec![], vec![]);
+    let room = |out: &[u64]| out.len().checked_sub(count).map_or(0, |index| out[index]);
     let mut calls = vec![];
     // When the last event was read, and when the first call failed.
     let (mut read, mut failed_at) = (0, u64::MAX);
     // When the stream ended, if it did so before its input.
     let mut ended_at = u64::MAX;
     let mut results = 0;
-    // A signal that waits for the last record.
-    let mut waits = false;
     for (delay, event) in input {
-        let room = out.len().checked_sub(count).map_or(0, |index| out[index]);
-        read = read.max(room) + delay;
+        read = read.max(room(&out)).max(room(&signals_out)) + delay;
         let last_out = out.last().copied().unwrap_or(0);
         if read >= ended_at || !has_handler && read >= failed_at {
             break;
@@ -518,7 +606,6 @@ fn expected(input: &Input, count: usize, has_handler: bool, stop_after: Option<u
                 }
                 calls.push((*key, read, finished, !is_over && !is_good));
                 out.push(time);
-                waits = false;
                 match call.result {
                     Outcome::Good => Some((time, Ok(Record(*key, value(*key))))),
                     Outcome::Replaced if has_handler => Some((time, Ok(Record(*key, 0)))),
@@ -526,17 +613,11 @@ fn expected(input: &Input, count: usize, has_handler: bool, stop_after: Option<u
                     _ => Some((time, failed(*key, "broken"))),
                 }
             }
-            Ok(CompleteTo(key)) if read < last_out => {
-                let is_first = !std::mem::replace(&mut waits, true);
-                match seen.items.last_mut() {
-                    Some((_, Some(Ok(CompleteTo(last))))) if !is_first => {
-                        *last = *key.max(last);
-                        None
-                    }
-                    _ => Some((last_out, Ok(CompleteTo(*key)))),
-                }
+            Ok(CompleteTo(key)) => {
+                let time = read.max(last_out);
+                signals_out.push(time);
+                Some((time, Ok(CompleteTo(*key))))
             }
-            Ok(CompleteTo(key)) => Some((read, Ok(CompleteTo(*key)))),
             Err(error) => Some((read.max(last_out), Err((None, error.to_string())))),
         };
         if let Some((time, item)) = given.filter(|_| !is_over) {
@@ -673,6 +754,16 @@ fn inputs() -> impl Strategy<Value = Vec<(u64, What)>> {
     prop::collection::vec((time(), what), 0..20)
 }
 
+/// How the records are changed.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// With `map`.
+    Plain,
+    /// With calls that are finished at once.
+    Fast,
+    Slow,
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
@@ -687,5 +778,54 @@ proptest! {
         let input = with_keys(&input);
         let seen = run(&input, count, has_handler, stop_after, is_dropped);
         prop_assert_eq!(seen, expected(&input, count, has_handler, stop_after));
+    }
+
+    /// The events are those of a plain `map`, however long the calls take, also with windows after them
+    /// and an error of a later step.
+    #[test]
+    fn the_events_do_not_depend_on_speed(
+        input in inputs(),
+        count in 1..6_usize,
+        lengths in prop::option::of((1..12_u64, 1..30_u64)),
+        broken in 0..60_u64,
+    ) {
+        let input = with_keys(&input);
+        let results = |way| {
+            let runtime = TestRuntime::new(0);
+            let mut input = input.clone();
+            if way != Way::Slow {
+                input.iter_mut().for_each(|(delay, _)| *delay = 0);
+            }
+            let events = potok::try_from_events(delayed(&runtime, input));
+            let sleeper = runtime.clone();
+            let call = move |(key, call): (u64, Call)| {
+                let takes = if way == Way::Slow { call.takes } else { 0 };
+                let sleep = sleeper.sleep(Duration::from_millis(takes));
+                async move {
+                    if takes > 0 {
+                        sleep.await;
+                    }
+                    key
+                }
+            };
+            let keys = match way {
+                Way::Plain => events.map(|(key, _)| key).boxed(),
+                Way::Fast | Way::Slow => events.map_async(call, count).boxed(),
+            };
+            let check = move |end| if end < broken { Ok(end) } else { Err("too late") };
+            let results = match lengths {
+                None => keys.try_map(check).boxed(),
+                Some((first, second)) => {
+                    let windows = keys.window(first).accumulate(0, |n, _| *n += 1);
+                    let windows = windows.try_map(move |window| check(window.end));
+                    let windows = windows.window(second).accumulate(0, |n, _| *n += 1);
+                    windows.map(|window| window.end).boxed()
+                }
+            };
+            runtime.run(results.into_events().map(plain).collect::<Vec<_>>())
+        };
+        let plain = results(Way::Plain);
+        prop_assert_eq!(&results(Way::Fast), &plain);
+        prop_assert_eq!(&results(Way::Slow), &plain);
     }
 }

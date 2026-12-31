@@ -210,6 +210,35 @@ fn every_step_passes_the_time_on() {
     assert_eq!(minutes(session), expected);
 }
 
+/// The repeat at 31 does not go on, but the input came to it. So the windows before it are over, and
+/// the one from 30 on, which never got a record, is not.
+#[test]
+fn a_repeat_that_changes_leaves_out_shows_the_time() {
+    fn windows(all: Pipeline<impl Source<Key = u64, Record = Window<u64, Vec<i32>>>>) {
+        let all: Vec<_> = TestRuntime::new(0).run(all.try_collect()).unwrap();
+        let expected = [(0, vec![4]), (10, vec![]), (20, vec![])];
+        let expected = expected.map(|(start, value)| Window {
+            start,
+            end: start + 10,
+            value,
+            is_complete: true,
+        });
+        assert_eq!(all, expected);
+    }
+    let input = || {
+        let records = stream::iter([(5_u64, 4), (31, 4)]);
+        records.keyed(|r| r.0).map(|r| r.1)
+    };
+    windows(input().changes().window(10).with_empty().records(4));
+    windows(input().graph(|x| x.changes().window(10).with_empty().records(4)));
+    let groups = input().group_by(|_| (), 1).changes().map(|(_, x)| x);
+    windows(groups.window(10).with_empty().records(4));
+    windows(input().graph(|x| {
+        let changes = x.group_by(|_| (), 1).changes().map(|(_, x)| x);
+        changes.window(10).with_empty().records(4)
+    }));
+}
+
 /// A step that gives the records other keys starts anew.
 #[test]
 fn other_keys_do_not_pass_the_time_on() {

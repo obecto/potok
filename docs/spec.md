@@ -396,7 +396,9 @@ one that ends at 30 goes on alone right after its end, so the window that ends a
 **A `CompleteTo` that comes while any chunk in the graph is filling** waits for the next record that the graph
 receives. Until then, windows still end up to its time, in all branches together, but only as long as every
 chunk that is filling can still get something from a window before it. Otherwise, that chunk would come too
-late if the input ended now.
+late if the input ended now. If the input ends first, the signal takes its place by time: after the results up
+to its time, such as an unfinished chunk, and before the later ones, such as the windows that end after it. If
+an error comes first, the signal is not sent.
 
 **The last chunk can have a later key than in a chain.** A chunk that was still filling when the input ended
 has the key of the last record that the graph received, or of the last window that ended if that is later. In

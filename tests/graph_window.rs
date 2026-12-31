@@ -763,6 +763,74 @@ fn windows_that_the_input_came_to_after_a_concat_are_the_same() {
     assert_eq!(graph, (windows, vec![vec![60, 120], vec![240]]));
 }
 
+/// Without the `filter`, the record at 130 ends the first window in a chain too.
+#[test]
+fn a_record_that_stays_after_a_concat_ends_the_same_windows_in_both() {
+    let (chain, graph) = after_a_concat!([&[10], 11 => 130, 150], map(|x| x));
+    let windows = vec![(60, vec![10], false), (180, vec![130, 150], false)];
+    assert_eq!(chain, (windows, vec![vec![60, 180]]));
+    assert_eq!(graph, chain);
+}
+
+/// The other input of the `merge` comes to 400, so to the end of the window that holds 130.
+#[test]
+fn a_window_over_one_that_was_cut_short_can_be_complete_after_a_merge() {
+    let input = || {
+        let cut_short = |time, length| numbers(&[time]).window(length).records(1).map(|w| w.end);
+        cut_short(11, 130).merge(cut_short(400, 500))
+    };
+    let window = |w: Window<u64, Vec<u64>>| (w.value, w.is_complete);
+    let expected = [
+        Event::Record(180, (vec![130], true)),
+        Event::Record(540, (vec![500], false)),
+    ];
+    assert_eq!(
+        read_events(input().window(60).records(9).map(window)),
+        expected
+    );
+    let graph = input().graph(|r| r.window(60).records(9).map(window));
+    assert_eq!(read_events(graph), expected);
+}
+
+/// The ends of the complete windows before the error.
+fn ends_before_an_error(
+    windows: Pipeline<impl Source<Key = u64, Record = Window<u64, Vec<u64>>>>,
+) -> Vec<u64> {
+    let mut items: Vec<_> = TestRuntime::new(0).run(windows.collect());
+    assert!(items.pop().is_some_and(|last| last.is_err()));
+    let windows = items.into_iter().map(Result::unwrap);
+    windows.filter(|w| w.is_complete).map(|w| w.end).collect()
+}
+
+/// The graph knows of the time 15, which the `filter` hides from the chain until the next record.
+#[test]
+fn a_graph_can_give_more_windows_before_an_error() {
+    let input = || {
+        let records = [5, 15].map(|x| Ok(Event::Record(x, x)));
+        potok::try_from_events(stream::iter(records).chain(stream::iter([Err("broken")])))
+    };
+    let chain = input().filter(|x| *x != 15).window(10).records(3);
+    assert_eq!(ends_before_an_error(chain), []);
+    let graph = input().graph(|r| r.filter(|x| *x != 15).window(10).records(3));
+    assert_eq!(ends_before_an_error(graph), [10]);
+}
+
+/// The chunk in the other branch still waits for a record, so it holds back the signal.
+#[test]
+fn a_graph_can_give_fewer_windows_before_an_error() {
+    let input = || {
+        let records = [3, 4, 5].map(|x| Ok(Event::Record(x, x)));
+        let end = [Ok(Event::CompleteTo(10)), Err("broken")];
+        potok::try_from_events(stream::iter(records).chain(stream::iter(end)))
+    };
+    assert_eq!(ends_before_an_error(input().window(10).records(3)), [10]);
+    let graph = input().graph(|r| {
+        let _ = r.chunks(2);
+        r.window(10).records(3)
+    });
+    assert_eq!(ends_before_an_error(graph), []);
+}
+
 /// The next input of the `concat` comes to the end of the window that holds 130.
 #[test]
 fn a_window_over_one_that_was_cut_short_can_be_complete_after_a_concat() {

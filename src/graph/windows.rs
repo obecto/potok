@@ -16,10 +16,11 @@ impl<'g, K: Time, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
     /// [`combine_latest`](Self::combine_latest) gives one result for them.
     ///
     /// The windows are the same as those of a pipeline with the same steps, also beside other branches,
-    /// with two exceptions. The last chunk before a window can have a later key, as
-    /// [`chunks`](Self::chunks) says. And after a [`concat`](crate::Pipeline::concat), a window can be
+    /// with three exceptions. The last chunk before a window can have a later key, as
+    /// [`chunks`](Self::chunks) says. After a [`concat`](crate::Pipeline::concat), a window can be
     /// marked as not complete although a pipeline has it as complete, and an empty one can be missing.
-    /// This happens if an earlier input of the `concat` ended in the middle of a window or session.
+    /// This happens if an earlier input of the `concat` ended in the middle of a window or session. If
+    /// the input fails, a graph can give more or fewer results before the error than a pipeline.
     /// Section 4 of the specification says more, under "Inside a graph".
     ///
     /// A [`flatten`](Self::flatten) before the window no longer matters when branches meet after it.

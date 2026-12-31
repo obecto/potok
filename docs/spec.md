@@ -217,8 +217,8 @@ let totals = payments
   the first record.
 - **A window is complete if the input came to its end** ([section 5](#how-far-the-input-came)). Windows that the
   end of the input cut short are not complete. They still have their end as their key, although that time never
-  came. A window over such windows is therefore not complete either, unless a later input of a `concat` comes
-  to its end. Empty windows come only up to the point that the input did reach, not up to such an end.
+  came. Such a key does not show that the input came that far. On its own, it neither makes another window
+  complete nor brings empty windows.
 - **A window includes its start but not its end.** A record exactly on the border belongs to the later one.
   Windows start at multiples of the length, or of the step with `every`, counted from the zero of the time
   type. For `SystemTime` that is the Unix epoch. The step cannot be longer than the length, because records
@@ -342,7 +342,7 @@ come through in their place. An error of the other input comes out when a main r
 time or later. If it has no time, its place is right after the last record or signal of that input. If the other
 input ends without a record, the stream ends at the first main record whose time that input had not declared
 complete. Main records before it are skipped. So the result never depends on which input is faster. If the main
-input is quiet, whoever [watches](#watching) the pipeline still learns of the failure at once.
+input is quiet, whoever [watches](#watching-a-pipeline) the pipeline still learns of the failure at once.
 
 `join_within` reads the input that is behind in time, so it holds only records that can still find a pair.
 If one input has more of them than the capacity, that is an error, because waiting would never free any room.
@@ -622,9 +622,9 @@ An operator is finished when it passes the checks that apply to it.
 | Example from the documentation | It compiles, runs and gives the result that is shown. |
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
-| The same steps in a chain and in a graph | They give the same records with the same keys, also beside other branches. The only exceptions are the ones that [section 4](#inside-a-graph) describes: the last chunk, windows after a `concat` whose earlier input ended in the middle of a window, and the number of results before an error of the input. |
+| The same steps in a chain and in a graph | They give the same records with the same keys, also beside other branches. The only differences are those that [Inside a graph](#inside-a-graph) describes. |
 | A record that goes back in time | The error names the input and both keys. |
-| Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. The only exception is after a `concat` whose earlier input ended in the middle of a window: if the result of that window is left out, it no longer ends the windows before it early. They can then be complete, and `with_empty` can add empty ones. |
+| Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. In a chain, there is one exception, which follows from the last paragraph of [Inside a graph](#inside-a-graph). |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
 | An input that always has a record ready | Other tasks still run, and a dropped pipeline stops, also when every record is filtered out and when the program reads in a loop of its own. |
 | Ending and dropping | Held records are sent when the input ends. No task keeps running after a drop. |

@@ -18,7 +18,7 @@ use crate::runtime::Runtime;
 use crate::sort::Sorted;
 use crate::time::Time;
 use crate::turn::{LIMIT, Turn, give_way};
-use crate::watch::{Source, Steps, Watch, at_most};
+use crate::watch::{Source, Steps, Watch, at_most, behind};
 
 /// A stream with the operators of potok.
 ///
@@ -1148,8 +1148,9 @@ impl<S> Fused<S> {
 }
 
 impl<S: Source> Fused<S> {
-    /// Drops the source. The stream has ended then, although its input may go on. `last` is the
-    /// latest key that has come from it.
+    /// Drops the source at the item that has just come from it, or before the first one. The stream
+    /// has ended then, although its input may go on. `last` is the key of the item. A step that has
+    /// asked for more since then needs a [`Noted`] source.
     pub(crate) fn close_at(&mut self, last: Option<&S::Key>) {
         let last = last.and_then(|last| self.last_time(Some(last)));
         *self = Self::ended(last.cloned());
@@ -1176,7 +1177,9 @@ impl<S: Source> Stream for Fused<S> {
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
-                *self = Self::Ended(None);
+                // While the error waits in a merge, the other input goes on, and this time counts.
+                let last = source.last_time(None).cloned();
+                *self = Self::ended(last);
                 Poll::Ready(Some(Err(error)))
             }
             item => item,
@@ -1202,6 +1205,66 @@ impl<S: Source> Source for Fused<S> {
                 Some(at_most(last, limit))
             }
         }
+    }
+}
+
+/// A source for a step that has to know how far the input had come with the last item, also after it
+/// has asked for the next one.
+///
+/// By then the source can have read and left out others. How many depends on the speed, so it must not
+/// be asked any more. This one notes the answer with every item.
+pub(crate) struct Noted<S, K> {
+    source: Fused<S>,
+    /// The time of the last item, if that is earlier than its key.
+    behind: Option<K>,
+}
+
+impl<S: Source> Noted<S, S::Key> {
+    pub(crate) fn new(source: Fused<S>) -> Self {
+        Self {
+            source,
+            behind: None,
+        }
+    }
+
+    /// How far the input had come with the last item. `last` is the latest key so far.
+    pub(crate) fn given<'a>(&'a self, last: &'a S::Key) -> &'a S::Key {
+        self.behind.as_ref().unwrap_or(last)
+    }
+
+    /// Drops the source. The stream has ended then with its last item, although its input may go on.
+    pub(crate) fn close_at(&mut self, last: Option<&S::Key>) {
+        let last = last.map(|last| self.given(last).clone());
+        self.source = Fused::ended(last);
+    }
+}
+
+impl<S: Unpin, K> Unpin for Noted<S, K> {}
+
+impl<S: Source> Stream for Noted<S, S::Key> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // It goes on as it is, like in `Fused`.
+        let item = self.source.poll_next_unpin(cx);
+        if let Poll::Ready(Some(Ok(Event::Record(key, _) | Event::CompleteTo(key)))) = &item {
+            // After a key that the input never came to, no signal is older than that key.
+            self.behind = behind(&self.source, key);
+        }
+        item
+    }
+}
+
+impl<S: Source> Source for Noted<S, S::Key> {
+    type Key = S::Key;
+    type Record = S::Record;
+
+    fn list(&self, steps: &mut Steps) {
+        self.source.list(steps);
+    }
+
+    fn last_time<'a>(&'a self, limit: Option<&'a S::Key>) -> Option<&'a S::Key> {
+        self.source.last_time(limit)
     }
 }
 

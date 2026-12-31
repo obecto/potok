@@ -41,9 +41,12 @@ pub trait Source:
     /// ended. A record counts even if a step on the way has left it out.
     ///
     /// The key of the item can be later than that: the end of a window that was cut short is a time
-    /// that the input never came to. What was read since the item does not count yet, because that
-    /// depends on the speed. So every caller gives the time that it asks about as a `limit`, at most
-    /// the key of the item, and gets nothing later. Only after the end there is none.
+    /// that the input never came to. So every caller gives the time that it asks about as a `limit`, at
+    /// most the key of the item, and gets nothing later. There is none after the end or an error.
+    ///
+    /// It has to ask before it polls this step again. After that the answer depends on the speed,
+    /// because this step can have read and left out other items. If it is needed then, the step reads
+    /// its source through a [`Noted`](crate::pipeline::Noted).
     ///
     /// A step without times agrees with its items.
     #[doc(hidden)]
@@ -61,6 +64,13 @@ pub(crate) fn at_most<'a, K: Key>(time: &'a K, limit: Option<&'a K>) -> &'a K {
 pub(crate) fn came_to<S: Source>(source: &S, time: &S::Key) -> bool {
     let last = source.last_time(Some(time));
     last.is_some_and(|last| !time.is_later(last))
+}
+
+/// How far the input of this step had come with its last item, which has this key, if that was not as
+/// far as the key.
+pub(crate) fn behind<S: Source>(source: &S, key: &S::Key) -> Option<S::Key> {
+    let last = source.last_time(Some(key));
+    last.filter(|last| key.is_later(last)).cloned()
 }
 
 /// The steps found so far. Its name is not public, so only potok can implement [`Source`].

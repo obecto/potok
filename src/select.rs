@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use crate::chunks::keep_later;
 use crate::error::Step;
 use crate::event::{Event, EventResult, Key};
-use crate::pipeline::{Fused, Pipeline};
+use crate::pipeline::{Fused, Noted, Pipeline};
 use crate::watch::{Source, Steps};
 
 impl<S, K, T> Pipeline<S>
@@ -102,9 +102,8 @@ where
     where
         R: Source<Key = K2>,
     {
-        let source = self.into_fused();
         Pipeline::new(TakeUntil {
-            source,
+            source: Noted::new(self.into_fused()),
             other,
             last: None,
             step: Step::here("take_until"),
@@ -304,7 +303,7 @@ where
 }
 
 struct TakeUntil<S, R, K> {
-    source: Fused<S>,
+    source: Noted<S, K>,
     /// The stream that can end this one.
     other: Pipeline<R>,
     /// The latest time so far.

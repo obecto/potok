@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use crate::chunks::keep_later;
 use crate::error::{Error, ErrorKind, Step};
 use crate::event::{Event, EventResult, Key};
-use crate::pipeline::{Fused, Pipeline};
+use crate::pipeline::{Fused, Noted, Pipeline};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps, at_most};
 
@@ -44,7 +44,7 @@ where
         R: Source<Key = K, Record = T>,
     {
         Pipeline::new(Concat {
-            first: self.into_fused(),
+            first: Noted::new(self.into_fused()),
             second: other.into_fused(),
             is_first: true,
             second_has_come: false,
@@ -57,7 +57,7 @@ where
 }
 
 struct Concat<S, R, K> {
-    first: Fused<S>,
+    first: Noted<S, K>,
     second: Fused<R>,
     /// Whether the first stream is still read.
     is_first: bool,
@@ -157,8 +157,8 @@ where
         // What the first stream has given still counts, because the time never goes back. Its last
         // key can be the end of a window that was cut short, and then its input did not come so far.
         let given = later(self.last.as_ref(), self.complete.as_ref());
-        let given = given.and_then(|given| self.first.last_time(Some(given)));
-        later(second, given.map(|given| at_most(given, limit)))
+        let given = given.map(|given| at_most(self.first.given(given), limit));
+        later(second, given)
     }
 }
 

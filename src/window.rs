@@ -113,21 +113,24 @@ where
         }
     }
 
-    /// Takes the first window that ends at this time or earlier.
+    /// Takes the first window that ends at `due` or earlier. `time` is the one that has come, and it is
+    /// not earlier.
     ///
     /// This also finds the windows without records, one by one, so that a gap of any length takes no
     /// memory.
     ///
     /// The time can be the end of another window that was cut short, so `came_to` says whether the
-    /// input came to the end of this one. Windows without records do not come out otherwise.
+    /// input came to the end of this one. If not, no window without records comes out up to `time`, and
+    /// they are passed over in one go, because there can be any number of them.
     fn pop_due(
         &self,
         open: &mut Open<K, V>,
+        due: &K,
         time: &K,
         came_to: impl FnOnce(&K) -> bool,
     ) -> Result<Option<Window<K, V>>, ErrorKind> {
         if let Some(first) = open.windows.front() {
-            if first.end > *time {
+            if first.end > *due {
                 return Ok(None);
             }
             let window = open.windows.pop_front();
@@ -141,12 +144,19 @@ where
         else {
             return Ok(None);
         };
-        if end > *time {
+        if end > *due {
             return Ok(None);
         }
         exactly_later(start, length)?;
+        if !came_to(&end) {
+            // If no period fits here, the record with this time brings the error.
+            let last = last_start(time, length, step);
+            let next = last.and_then(|last| first_start(last, time, length, step));
+            open.next = next.ok();
+            return Ok(None);
+        }
         let next = exactly_later(start, step)?;
-        let start = open.next.replace(next).filter(|_| came_to(&end));
+        let start = open.next.replace(next);
         Ok(start.map(|start| Window::new(start, end, (self.empty)())))
     }
 
@@ -241,16 +251,17 @@ where
     fn end(
         &mut self,
         open: &mut Open<K, V>,
+        due: &K,
         time: &K,
         came_to: impl FnOnce(&K) -> bool,
         idle: Option<&K>,
     ) -> Result<(Option<Window<K, V>>, bool), ErrorKind> {
-        let window = self.pop_due(open, time, came_to)?;
+        let window = self.pop_due(open, due, time, came_to)?;
         let is_over = match self.shape {
             _ if !open.windows.is_empty() => false,
             Shape::Periods {
                 with_empty: true, ..
-            } => idle.is_some_and(|idle| idle <= time),
+            } => idle.is_some_and(|idle| idle <= due),
             _ => true,
         };
         Ok((window, is_over))
@@ -740,7 +751,7 @@ where
             };
             if let Some(time) = time {
                 let came_to = |end: &K| came_to(&this.source, end);
-                match this.summary.pop_due(&mut this.open, time, came_to) {
+                match this.summary.pop_due(&mut this.open, time, time, came_to) {
                     Ok(None) => {}
                     Ok(Some(window)) => return Poll::Ready(Some(record(window))),
                     Err(kind) => {

@@ -8,7 +8,7 @@ use futures_util::stream::{Select, select};
 use crate::chunks::keep_later;
 use crate::error::{Error, Step};
 use crate::event::{Event, EventResult, Key, Unkeyed};
-use crate::pipeline::{Fused, Pipeline, Records};
+use crate::pipeline::{Fused, Noted, Pipeline, Records};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
 
@@ -161,7 +161,7 @@ where
 }
 
 pub(crate) struct WithLatestFrom<S, R, K, B> {
-    main: Fused<S>,
+    main: Noted<S, K>,
     other: Pipeline<R>,
     latest: Option<B>,
     other_open: bool,
@@ -178,7 +178,7 @@ where
 {
     pub(crate) fn new(main: Fused<S>, other: Pipeline<R>, step: Step) -> Self {
         Self {
-            main,
+            main: Noted::new(main),
             other,
             latest: None,
             other_open: true,

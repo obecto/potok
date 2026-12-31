@@ -1,40 +1,131 @@
 //! Random chains of steps against a plain model of how far the input came.
 //!
-//! In the model, a stream is a list of items. Each one has its key, and the time that the input had
-//! come to with it. That one is earlier for a window that the end of the input cut short.
+//! In the model, a stream is a list of events. Each one has its key, and the time that the input had
+//! come to with it. That one is earlier for a window that the end of the input cut short. It belongs
+//! to the event for good, so no step of the model can ask for it later.
+//!
+//! The inputs are not always ready. That must not change any result.
 
 mod support;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 
 use futures::stream::{self, TryStreamExt};
 use potok::prelude::*;
-use potok::{Boxed, Source};
+use potok::{Boxed, Source, Unkeyed};
 use proptest::prelude::*;
 use support::TestRuntime;
 
 /// The records are their own keys.
 type Stream = Pipeline<Boxed<'static, u64, u64>>;
 
-#[derive(Clone, Debug, Default)]
-struct Model {
-    /// The key and the time of the input, which is at most the key.
-    items: Vec<(u64, u64)>,
-    /// The last time of the input. `None` if there was no record at all.
-    end: Option<u64>,
-    /// The latest signal. A stream that goes on after this one has to begin later.
-    signal: Option<u64>,
+/// For the same key, a signal comes after the records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Record,
+    Signal,
 }
 
-/// The distance from the record before, and whether a `filter` leaves it out.
-type Input = Vec<(u64, bool)>;
+#[derive(Clone, Copy, Debug)]
+struct Item {
+    key: u64,
+    kind: Kind,
+    /// How far the input had come, at most the key.
+    time: u64,
+}
+
+fn record(key: u64, time: u64) -> Item {
+    let (kind, time) = (Kind::Record, time.min(key));
+    Item { key, kind, time }
+}
+
+/// A signal is always for a time that the input came to.
+fn signal(key: u64) -> Item {
+    let (kind, time) = (Kind::Signal, key);
+    Item { key, kind, time }
+}
+
+/// How the stream ends. The time is the last one of the input, or `None` if nothing came at all.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Of(Option<u64>),
+    /// An error, and the key of the record that failed, if there is one.
+    Failed(Option<u64>, Option<u64>),
+}
+
+impl End {
+    fn time(self) -> Option<u64> {
+        let (End::Of(time) | End::Failed(_, time)) = self;
+        time
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Model {
+    items: Vec<Item>,
+    end: End,
+}
+
+impl Model {
+    /// How far the input had come with the last of these items.
+    fn given(&self) -> Option<u64> {
+        self.items.iter().map(|item| item.time).max()
+    }
+
+    /// The model of a stream that stops after so many items.
+    fn cut(&self, count: usize) -> Model {
+        let items = self.items[..count].to_vec();
+        let end = End::Of(items.iter().map(|item| item.time).max());
+        Model { items, end }
+    }
+
+    fn after_records(&self, count: usize) -> Option<usize> {
+        let records = self.items.iter().enumerate();
+        let mut records = records.filter(|(_, item)| item.kind == Kind::Record);
+        match count.checked_sub(1) {
+            None => Some(0),
+            Some(before) => records.nth(before).map(|(index, _)| index + 1),
+        }
+    }
+
+    fn records(&self) -> usize {
+        let items = self.items.iter();
+        items.filter(|item| item.kind == Kind::Record).count()
+    }
+
+    fn first_record(&self, is_it: impl Fn(u64) -> bool) -> Option<usize> {
+        let mut items = self.items.iter();
+        items.position(|item| item.kind == Kind::Record && is_it(item.key))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum What {
+    /// The distance from the latest time so far, and whether a `filter` lets it through.
+    Record(u64, bool),
+    /// The same distance for a signal. For an old one it is negative.
+    Complete(i64),
+    /// Nothing comes after it.
+    Failure,
+}
+
+/// What comes, and how often the input is not ready before it and before its end.
+type Input = (Vec<(usize, What)>, usize);
 
 #[derive(Clone, Debug)]
 enum Op {
     Buffer(usize),
     LeaveOut(u64),
+    KeepBelow(u64),
+    FailAt(u64),
     Take(usize),
     TakeWhile(u64),
+    TakeUntil(Other),
+    WithLatest(Other),
+    JoinAsOf(Option<u64>),
     Chunks(usize),
     ChunksInGraph(usize),
     Windows {
@@ -46,7 +137,12 @@ enum Op {
         groups: u64,
         gap: u64,
     },
-    Concat(Second),
+    Concat {
+        second: Input,
+        cut: Option<u64>,
+        /// Whether a `filter` after it lets the second stream through.
+        is_kept: bool,
+    },
     Merge {
         input: Input,
         cut: Option<u64>,
@@ -54,162 +150,423 @@ enum Op {
     },
 }
 
-#[derive(Clone, Debug)]
-enum Second {
-    /// Goes on after the first stream, and can end with windows that were cut short too.
-    Goes { input: Input, cut: Option<u64> },
-    /// Says nothing new.
-    OldSignal(u64),
+/// Another stream. It says one thing, when so many records of the main one are left, and after so many
+/// polls.
+#[derive(Clone, Copy, Debug)]
+struct Other {
+    left: usize,
+    polls: usize,
+    says: Says,
 }
 
-fn keys(start: u64, input: &Input) -> Vec<(u64, bool)> {
-    let keys = input.iter().scan(start, |last, (distance, is_kept)| {
-        *last += distance;
-        Some((*last, *is_kept))
-    });
-    keys.collect()
+#[derive(Clone, Copy, Debug)]
+enum Says {
+    Value,
+    Nothing,
+    Failure,
 }
 
-/// An input that begins at this time. The second part of `cut` makes windows of it.
-fn input(start: u64, input: &Input, cut: Option<u64>) -> (Stream, Model) {
-    let keys = keys(start, input);
-    let kept = keys.iter().filter(|(_, is_kept)| *is_kept);
-    let model = Model {
-        items: kept.map(|(key, _)| (*key, *key)).collect(),
-        end: keys.last().map(|(key, _)| *key),
-        signal: None,
+/// How many records had reached the step when the other stream spoke. It may never have.
+type Seen = Arc<OnceLock<usize>>;
+
+impl Other {
+    fn attach(
+        self,
+        main: Stream,
+        chain: &Chain,
+    ) -> (Stream, Pipeline<Boxed<'static, Unkeyed, ()>>, Seen) {
+        // After another step like this, nobody knows how many records there will be.
+        let records = match chain.is_sure {
+            true => (chain.models)()[0].records().saturating_sub(self.left),
+            false => self.left,
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Seen::default();
+        let (counted, noted, mut polls) = (count.clone(), seen.clone(), self.polls);
+        let main = main.map(move |key| {
+            counted.fetch_add(1, SeqCst);
+            key
+        });
+        let other = stream::poll_fn(move |cx| {
+            let count = count.load(SeqCst);
+            if noted.get().is_some() {
+                return Poll::Ready(None);
+            }
+            if count >= records && polls == 0 {
+                noted.set(count).unwrap();
+                let says_something = !matches!(self.says, Says::Nothing);
+                return Poll::Ready(says_something.then_some(self.says));
+            }
+            polls -= usize::from(count >= records);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let other = other.pipeline().try_map(|says| match says {
+            Says::Failure => Err("failed"),
+            _ => Ok(()),
+        });
+        (main.boxed(), other.boxed(), seen)
+    }
+}
+
+/// After how many items the other stream spoke. It counts the records only, so there is one answer for
+/// each signal that may have come after the last of them.
+fn places(model: &Model, seen: usize) -> Vec<usize> {
+    let Some(first) = model.after_records(seen) else {
+        return vec![];
     };
-    let stream = stream::iter(keys).keyed(|(key, _)| *key);
-    let stream = stream.filter(|(_, is_kept)| *is_kept).map(|(key, _)| key);
-    match cut {
-        Some(length) => {
-            let stream = stream.window(length).records(99).map(|w| w.end);
-            (stream.boxed(), windows(&model, 1, length, length))
+    let signals = model.items[first..].iter();
+    let signals = signals.take_while(|item| item.kind == Kind::Signal);
+    (first..=first + signals.count()).collect()
+}
+
+struct Chain {
+    stream: Stream,
+    /// What the stream can give, asked after it has ended. There can be several answers after a step
+    /// with an [`Other`].
+    models: Box<dyn Fn() -> Vec<Model>>,
+    /// Whether there is only one answer.
+    is_sure: bool,
+    /// No key can be later.
+    limit: u64,
+}
+
+impl Chain {
+    fn step(
+        self,
+        stream: Pipeline<impl Source<Key = u64, Record = u64> + Send + 'static>,
+        model: impl Fn(&Model) -> Model + 'static,
+    ) -> Self {
+        Self {
+            stream: stream.boxed(),
+            models: Box::new(move || (self.models)().iter().map(&model).collect()),
+            ..self
         }
-        None => (stream.boxed(), model),
+    }
+
+    fn filter(mut self, keep: impl Fn(&u64) -> bool + Copy + Send + 'static) -> Self {
+        let stream = std::mem::replace(&mut self.stream, no_records());
+        self.step(stream.filter(keep), move |model| {
+            let mut model = model.clone();
+            let is_kept = |item: &Item| item.kind == Kind::Signal || keep(&item.key);
+            model.items.retain(is_kept);
+            model
+        })
+    }
+
+    fn race(self, stream: Stream, models: impl Fn(&Model) -> Vec<Model> + 'static) -> Self {
+        Self {
+            stream,
+            models: Box::new(move || (self.models)().iter().flat_map(&models).collect()),
+            is_sure: false,
+            limit: self.limit,
+        }
+    }
+}
+
+/// An input whose records begin at this time. With `cut`, windows of this length are made of it.
+fn input(start: u64, (all, pending_at_end): &Input, cut: Option<u64>) -> Chain {
+    let mut events = vec![];
+    // The latest time so far, and the first one that a record can have.
+    let (mut came, mut next) = (None, start);
+    let mut items = vec![];
+    let mut has_failed = false;
+    for (pending, what) in all {
+        let last = came.unwrap_or(start);
+        let event = match *what {
+            What::Record(distance, is_kept) => {
+                let key = (last + distance).max(next);
+                came = came.max(Some(key));
+                next = key;
+                items.extend(is_kept.then(|| record(key, key)));
+                Ok(Event::Record(key, (key, is_kept)))
+            }
+            What::Complete(distance) => {
+                let key = last.saturating_add_signed(distance);
+                came = came.max(Some(key));
+                next = next.max(key + 1);
+                items.push(signal(key));
+                Ok(Event::CompleteTo(key))
+            }
+            What::Failure => {
+                has_failed = true;
+                Err("failed")
+            }
+        };
+        events.push((*pending, event));
+        if has_failed {
+            break;
+        }
+    }
+    let end = if has_failed {
+        End::Failed(None, came)
+    } else {
+        End::Of(came)
+    };
+
+    let events = events
+        .into_iter()
+        .map(|(pending, event)| (pending, Some(event)));
+    let mut events = events.chain([(*pending_at_end, None)]).collect::<Vec<_>>();
+    events.reverse();
+    let events = stream::poll_fn(move |cx| match events.last_mut() {
+        Some((pending @ 1.., _)) => {
+            *pending -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        _ => Poll::Ready(events.pop().and_then(|(_, event)| event)),
+    });
+    let stream = potok::try_from_events(events).filter(|(_, is_kept)| *is_kept);
+    let model = Model { items, end };
+    let chain = Chain {
+        stream: stream.map(|(key, _)| key).boxed(),
+        models: Box::new(move || vec![model.clone()]),
+        is_sure: true,
+        limit: next.max(came.unwrap_or(0)),
+    };
+    match cut {
+        Some(length) => Op::windows(chain, 1, length, length),
+        None => chain,
     }
 }
 
 impl Op {
-    fn apply(&self, stream: Stream, model: Model, runtime: &TestRuntime) -> (Stream, Model) {
+    fn windows(mut chain: Chain, groups: u64, length: u64, step: u64) -> Chain {
+        chain.limit += length;
+        let stream = std::mem::replace(&mut chain.stream, no_records());
+        let model = move |model: &Model| windows(model, groups, length, step);
+        if groups == 1 {
+            let windows = stream.window(length).every(step).records(999);
+            return chain.step(windows.map(|w| w.end), model);
+        }
+        let stream = stream.group_by(move |key| key % groups, 9);
+        let windows = stream.window(length).every(step).records(999);
+        chain.step(windows.map(|(_, w)| w.end), model)
+    }
+
+    fn apply(&self, mut chain: Chain, runtime: &TestRuntime) -> Chain {
+        let stream = std::mem::replace(&mut chain.stream, no_records());
         match *self {
-            Op::Buffer(size) => (stream.buffer_on(size, runtime.clone()).boxed(), model),
+            Op::Buffer(size) => chain.step(stream.buffer_on(size, runtime.clone()), Model::clone),
             Op::LeaveOut(rest) => {
-                let keep = move |key: &u64| key % 4 != rest;
-                let mut model = model;
-                model.items.retain(|(key, _)| keep(key));
-                (stream.filter(keep).boxed(), model)
+                chain.stream = stream;
+                chain.filter(move |key| key % 4 != rest)
             }
-            Op::Take(count) => (stream.take(count).boxed(), take(model, count)),
+            Op::KeepBelow(limit) => {
+                chain.stream = stream;
+                chain.filter(move |key| *key < limit)
+            }
+            Op::FailAt(time) => {
+                let check = move |key| if key < time { Ok(key) } else { Err("too late") };
+                chain.step(stream.try_map(check), move |model| {
+                    let Some(failed) = model.first_record(|key| key >= time) else {
+                        return model.clone();
+                    };
+                    let Item { key, time, .. } = model.items[failed];
+                    let mut model = model.cut(failed);
+                    model.end = End::Failed(Some(key), Some(time));
+                    model
+                })
+            }
+            Op::Take(count) => chain.step(stream.take(count), move |model| {
+                let end = model.after_records(count);
+                end.map_or_else(|| model.clone(), |end| model.cut(end))
+            }),
             Op::TakeWhile(limit) => {
-                let count = model.items.iter().take_while(|(key, _)| *key < limit);
-                let count = count.count();
-                let mut stopped = take(model.clone(), count + 1);
-                stopped.items.truncate(count);
-                (stream.take_while(move |key| *key < limit).boxed(), stopped)
+                let stream = stream.take_while(move |key| *key < limit);
+                chain.step(stream, move |model| stop_at(model, |key| key >= limit))
+            }
+            Op::TakeUntil(other) => {
+                let (stream, until, seen) = other.attach(stream, &chain);
+                chain.race(stream.take_until(until).boxed(), move |model| {
+                    let Some(seen) = seen.get() else {
+                        return vec![model.clone()];
+                    };
+                    let places = places(model, *seen).into_iter();
+                    let stopped = places.map(|place| {
+                        let cut = model.cut(place);
+                        match other.says {
+                            Says::Value => cut,
+                            Says::Nothing => model.clone(),
+                            Says::Failure => failed(cut),
+                        }
+                    });
+                    stopped.collect()
+                })
+            }
+            Op::WithLatest(other) => {
+                let (stream, latest, seen) = other.attach(stream, &chain);
+                let stream = stream.with_latest_from(latest).map(|(key, ())| key);
+                chain.race(stream.boxed(), move |model| {
+                    // Until then, only the signals go on.
+                    let signals = |mut before: Model| {
+                        before.items.retain(|item| item.kind == Kind::Signal);
+                        before
+                    };
+                    let Some(seen) = seen.get() else {
+                        return vec![signals(model.clone())];
+                    };
+                    let places = places(model, *seen).into_iter();
+                    let results = places.map(|place| {
+                        let before = signals(model.cut(place));
+                        match other.says {
+                            Says::Value => {
+                                let items = [&before.items, &model.items[place..]].concat();
+                                Model { items, ..*model }
+                            }
+                            Says::Nothing => before,
+                            Says::Failure => failed(before),
+                        }
+                    });
+                    results.collect()
+                })
+            }
+            Op::JoinAsOf(value) => {
+                let other = stream::iter(value).keyed(|key| *key);
+                let stream = stream.join_as_of(other).map(|(key, _)| key);
+                chain.step(stream, move |model| match value {
+                    // Without any value, no pair is possible.
+                    None => stop_at(model, |_| true),
+                    Some(value) => {
+                        let mut model = model.clone();
+                        let is_signal = |item: &Item| item.kind == Kind::Signal;
+                        model.items.retain(|x| is_signal(x) || x.key >= value);
+                        model
+                    }
+                })
             }
             Op::Chunks(size) => {
                 let stream = stream.chunks(size).map(|chunk| chunk[chunk.len() - 1]);
-                (stream.boxed(), chunks(&model, size))
+                chain.step(stream, move |model| chunks(model, size))
             }
             Op::ChunksInGraph(size) => {
                 let last = |chunk: Vec<u64>| chunk[chunk.len() - 1];
                 let stream = stream.graph(move |x| x.chunks(size).map(last));
-                (stream.boxed(), chunks(&model, size))
+                chain.step(stream, move |model| chunks(model, size))
             }
             Op::Windows {
                 groups,
                 length,
                 step,
             } => {
-                let stream = stream.group_by(move |key| key % groups, 9);
-                let stream = stream.window(length).every(step).records(999);
-                let stream = stream.map(|(_, window)| window.end);
-                (stream.boxed(), windows(&model, groups, length, step))
+                chain.stream = stream;
+                Self::windows(chain, groups, length, step)
             }
             Op::Sessions { groups, gap } => {
+                chain.limit += gap;
                 let stream = stream.group_by(move |key| key % groups, 9);
                 let stream = stream.session(gap).records(999).map(|(_, w)| w.end);
-                (stream.boxed(), sessions(&model, groups, gap))
+                chain.step(stream, move |model| sessions(model, groups, gap))
             }
-            Op::Concat(ref second) => {
-                let given = model.items.last().map_or(0, |(key, _)| *key);
-                let (second, after) = match second {
-                    Second::Goes { input: all, cut } => {
-                        let start = model.signal.map_or(0, |signal| signal + 1);
-                        input(given.max(start), all, *cut)
-                    }
-                    Second::OldSignal(before) => {
-                        let time = given.saturating_sub(*before);
-                        let time = time.max(model.signal.unwrap_or(0));
-                        let signal = stream::iter([Event::CompleteTo(time)]);
-                        let model = Model {
-                            items: vec![],
-                            end: Some(time),
-                            signal: Some(time),
-                        };
-                        (potok::from_events(signal).boxed(), model)
-                    }
-                };
-                (stream.concat(second).boxed(), concat(model, after))
+            Op::Concat {
+                ref second,
+                cut,
+                is_kept,
+            } => {
+                // The second stream has to go on where the first one stops.
+                let mut start = chain.limit + 1;
+                if chain.is_sure {
+                    let items = &(chain.models)()[0].items;
+                    let next = |item: &Item| item.key + u64::from(item.kind == Kind::Signal);
+                    start = items.iter().map(next).max().unwrap_or(0);
+                }
+                let second = input(start, second, cut);
+                chain.limit = chain.limit.max(second.limit);
+                let after = (second.models)().remove(0);
+                let stream = stream.concat(second.stream);
+                let chain = chain.step(stream, move |model| concat(model, &after));
+                chain.filter(move |key| is_kept || *key < start)
             }
             Op::Merge {
                 input: ref all,
                 cut,
                 is_left,
             } => {
-                let (other, second) = input(0, all, cut);
+                let other = input(0, all, cut);
+                chain.limit = chain.limit.max(other.limit);
+                let second = (other.models)().remove(0);
                 if is_left {
-                    (other.merge(stream).boxed(), merge(&second, &model))
+                    let stream = other.stream.merge(stream);
+                    chain.step(stream, move |model| merge(&second, model))
                 } else {
-                    (stream.merge(other).boxed(), merge(&model, &second))
+                    let stream = stream.merge(other.stream);
+                    chain.step(stream, move |model| merge(model, &second))
                 }
             }
         }
     }
 }
 
-fn take(mut model: Model, count: usize) -> Model {
-    if model.items.len() >= count {
-        model.items.truncate(count);
-        model.end = model.items.last().map(|(_, time)| *time);
+fn no_records() -> Stream {
+    stream::empty().keyed(|key| *key).boxed()
+}
+
+/// An error of another stream has no key in this one.
+fn failed(model: Model) -> Model {
+    let end = End::Failed(None, model.end.time());
+    Model { end, ..model }
+}
+
+/// Reads the first record like this one, and ends the stream before it.
+fn stop_at(model: &Model, is_it: impl Fn(u64) -> bool) -> Model {
+    let Some(stop) = model.first_record(is_it) else {
+        return model.clone();
+    };
+    let end = model.cut(stop + 1).end;
+    Model {
+        end,
+        ..model.cut(stop)
     }
-    model
 }
 
 fn chunks(model: &Model, size: usize) -> Model {
-    let chunks = model.items.chunks(size).map(|chunk| {
-        let (key, time) = chunk[chunk.len() - 1];
-        // One that is still filling comes only at the end.
-        let is_full = chunk.len() == size;
-        let end = model.end.expect("a record has come");
-        (key, if is_full { time } else { end.min(key) })
-    });
-    Model {
-        items: chunks.collect(),
-        ..*model
+    let mut items = vec![];
+    // The number of records in the chunk, the last one of them, and a signal that came after it.
+    let (mut count, mut last, mut held) = (0, 0, None);
+    for item in &model.items {
+        match item.kind {
+            Kind::Record => {
+                items.extend(held.take().map(signal));
+                (count, last) = (count + 1, item.key);
+                if count == size {
+                    items.push(*item);
+                    count = 0;
+                }
+            }
+            Kind::Signal if count == 0 => items.push(*item),
+            Kind::Signal => held = held.max(Some(item.key)),
+        }
     }
+    if let End::Of(Some(end)) = model.end {
+        // One that is still filling comes only at the end.
+        items.extend((count > 0).then(|| record(last, end)));
+        items.extend(held.map(signal));
+    }
+    Model { items, ..*model }
 }
 
-/// `add` puts a record into the windows of its group. A window is its end, its group and its start.
-fn close_windows(
-    model: &Model,
-    mut add: impl FnMut(&mut BTreeMap<(u64, u64, u64), ()>, u64),
-) -> Model {
-    let mut open = BTreeMap::new();
+/// The end of a window, its group and its start.
+type Open = BTreeMap<(u64, u64, u64), ()>;
+
+/// `add` puts a record into the windows of its group.
+fn close_windows(model: &Model, add: impl Fn(&mut Open, u64)) -> Model {
+    let mut open = Open::new();
     let mut items = vec![];
-    let mut close = |open: &mut BTreeMap<(u64, u64, u64), ()>, up_to: u64, time: u64| {
+    let close = |open: &mut Open, items: &mut Vec<Item>, up_to: u64, time: u64| {
         while let Some(first) = open.first_entry().filter(|first| first.key().0 <= up_to) {
-            let end = first.remove_entry().0.0;
-            items.push((end, time.min(end)));
+            items.push(record(first.remove_entry().0.0, time));
         }
     };
-    for (key, time) in &model.items {
-        close(&mut open, *key, *time);
-        add(&mut open, *key);
+    for item in &model.items {
+        close(&mut open, &mut items, item.key, item.time);
+        match item.kind {
+            Kind::Record => add(&mut open, item.key),
+            Kind::Signal => items.push(*item),
+        }
     }
-    if let Some(end) = model.end {
-        close(&mut open, u64::MAX, end);
+    if let End::Of(Some(end)) = model.end {
+        close(&mut open, &mut items, u64::MAX, end);
     }
     Model { items, ..*model }
 }
@@ -231,43 +588,130 @@ fn sessions(model: &Model, groups: u64, gap: u64) -> Model {
     })
 }
 
-fn concat(first: Model, second: Model) -> Model {
-    // What the first one has given, but no later than its input came in all.
-    let given = first.items.last().map(|(key, _)| *key).min(first.end);
-    let end = match second.end {
-        None => first.end,
-        end => end.max(given),
+fn concat(first: &Model, second: &Model) -> Model {
+    if let End::Failed(..) = first.end {
+        return first.clone();
+    }
+    let given = first.given();
+    let last = |kind| {
+        let items = first.items.iter().filter(|item| item.kind == kind);
+        items.map(|item| item.key).max()
     };
-    let mut items = first.items;
-    // The keys of the second one are not earlier than the last one of the first.
-    let later = second.items.into_iter();
-    items.extend(later.map(|(key, time)| (key, Some(time).max(given).unwrap())));
-    let signal = second.signal.or(first.signal);
-    Model { items, end, signal }
+    let (record, complete) = (last(Kind::Record), last(Kind::Signal));
+    // A signal that says nothing new is left out.
+    let is_new = |item: &&Item| {
+        item.kind == Kind::Record || Some(item.key) > complete && Some(item.key) >= record
+    };
+    let second_items = second.items.iter().filter(is_new).map(|item| Item {
+        time: Some(item.time).max(given).unwrap(),
+        ..*item
+    });
+    let time = match second.end.time() {
+        None => first.end.time(),
+        time => time.max(given),
+    };
+    let end = match second.end {
+        End::Of(_) => End::Of(time),
+        End::Failed(key, _) => End::Failed(key, time),
+    };
+    let items = first.items.iter().copied().chain(second_items).collect();
+    Model { items, end }
+}
+
+/// The place in the order, and the item or the error there.
+type Placed = (Option<(u64, Kind)>, Result<Item, End>);
+
+/// One input of a merge, with the place of each item in time. An error has a place too, and `None`
+/// goes before everything.
+struct Side {
+    items: Vec<Placed>,
+    end: Option<u64>,
+}
+
+impl Side {
+    fn new(model: &Model) -> Self {
+        let mut items: Vec<(_, Result<Item, End>)> = vec![];
+        let mut last = None;
+        for item in &model.items {
+            let place = Some((item.key, item.kind));
+            // An old signal says nothing new.
+            if item.kind == Kind::Record || place > last {
+                items.push((place, Ok(*item)));
+                last = place;
+            }
+        }
+        if let End::Failed(key, _) = model.end {
+            // Without a record that failed, it comes directly after the last item.
+            let place = key.map(|key| (key, Kind::Record));
+            items.push((place.max(last), Err(model.end)));
+        }
+        items.reverse();
+        let end = model.end.time();
+        Self { items, end }
+    }
+
+    /// An input counts with its next item, or with its end.
+    fn time(&self) -> Option<u64> {
+        match self.items.last() {
+            Some((_, Ok(item))) => Some(item.time),
+            Some((_, Err(end))) => end.time(),
+            None => self.end,
+        }
+    }
+
+    fn drop_old_signals(&mut self, complete: Option<u64>) {
+        let is_old = |item: &Item| item.kind == Kind::Signal && Some(item.key) <= complete;
+        while let Some((_, Ok(_))) = self
+            .items
+            .last()
+            .filter(|(_, x)| x.is_ok_and(|x| is_old(&x)))
+        {
+            self.items.pop();
+        }
+    }
 }
 
 fn merge(left: &Model, right: &Model) -> Model {
-    let (mut l, mut r) = (left.items.as_slice(), right.items.as_slice());
+    let (mut left, mut right) = (Side::new(left), Side::new(right));
     let mut items = vec![];
-    // An input counts with its next item, or with its end.
-    let time = |rest: &[(u64, u64)], end| rest.first().map(|(_, time)| *time).or(end);
-    while let Some(key) = l.first().into_iter().chain(r.first()).map(|x| x.0).min() {
-        let time = time(l, left.end).max(time(r, right.end)).unwrap();
-        items.push((key, time.min(key)));
-        let side = if l.first().is_some_and(|x| x.0 == key) {
-            &mut l
-        } else {
-            &mut r
+    let mut complete = None;
+    loop {
+        left.drop_old_signals(complete);
+        right.drop_old_signals(complete);
+        let time = left.time().max(right.time());
+        let is_left = match (left.items.last(), right.items.last()) {
+            (None, None) => {
+                let end = End::Of(time);
+                return Model { items, end };
+            }
+            (Some((l, _)), Some((r, _))) => l <= r,
+            (l, _) => l.is_some(),
         };
-        *side = &side[1..];
+        let side = if is_left { &mut left } else { &mut right };
+        match side.items.pop().unwrap().1 {
+            Ok(item) => {
+                if item.kind == Kind::Signal {
+                    complete = Some(item.key);
+                }
+                let time = time.unwrap().min(item.key);
+                items.push(Item { time, ..item });
+            }
+            Err(end) => {
+                let End::Failed(key, _) = end else {
+                    unreachable!()
+                };
+                let end = End::Failed(key, time);
+                return Model { items, end };
+            }
+        }
     }
-    let end = left.end.max(right.end);
-    let signal = left.signal.max(right.signal);
-    Model { items, end, signal }
 }
 
-/// The windows of this length, also those without records: `(end, count, is_complete)`.
-fn expected(model: &Model, length: u64) -> Vec<(u64, u32, bool)> {
+/// The windows of this length, also those without records, as `(end, count, is_complete)`, and
+/// whether an error follows.
+type Windows = (Vec<(u64, u32, bool)>, bool);
+
+fn expected(model: &Model, length: u64) -> Windows {
     let mut all = vec![];
     let mut open: Option<(u64, u32)> = None;
     // `up_to` closes windows, and `time` says which of them are complete.
@@ -280,32 +724,62 @@ fn expected(model: &Model, length: u64) -> Vec<(u64, u32, bool)> {
             *open = Some((end + length, 0));
         }
     };
-    for (key, time) in &model.items {
+    for Item { key, kind, time } in &model.items {
         close(&mut open, *key, *time);
-        open.get_or_insert((key - key % length + length, 0)).1 += 1;
+        if *kind == Kind::Record {
+            open.get_or_insert((key - key % length + length, 0)).1 += 1;
+        }
     }
-    if let Some(time) = model.end {
+    let End::Of(end) = model.end else {
+        return (all, true);
+    };
+    if let Some(time) = end {
         close(&mut open, time, time);
     }
-    all.extend(
-        open.filter(|(_, count)| *count > 0)
-            .map(|(end, count)| (end, count, false)),
-    );
-    all
+    let open = open.filter(|(_, count)| *count > 0);
+    all.extend(open.map(|(end, count)| (end, count, false)));
+    (all, false)
+}
+
+fn collect<T>(
+    runtime: &TestRuntime,
+    mut stream: Pipeline<impl Source<Record = T>>,
+) -> (Vec<T>, bool) {
+    let mut all = vec![];
+    let has_failed = runtime.run(async {
+        loop {
+            match stream.try_next().await {
+                Ok(Some(record)) => all.push(record),
+                end => return end.is_err(),
+            }
+        }
+    });
+    (all, has_failed)
 }
 
 fn inputs() -> impl Strategy<Value = Input> {
-    let record = (0..12_u64, prop::bool::weighted(0.7));
-    prop::collection::vec(record, 0..6)
+    let what = prop_oneof![
+        12 => (0..12_u64, any::<bool>()).prop_map(|(distance, is_kept)| {
+            What::Record(distance, is_kept)
+        }),
+        3 => (0..12_i64).prop_map(What::Complete),
+        3 => (-30..0_i64).prop_map(What::Complete),
+        1 => Just(What::Failure),
+    ];
+    let pending = || prop_oneof![1 => Just(0), 1 => 1..4_usize];
+    (prop::collection::vec((pending(), what), 0..5), pending())
 }
 
 fn cuts() -> impl Strategy<Value = Option<u64>> {
-    prop::option::of(5..20_u64)
+    prop::option::weighted(0.6, 5..20_u64)
+}
+
+fn others() -> impl Strategy<Value = Other> {
+    let says = prop_oneof![Just(Says::Value), Just(Says::Nothing), Just(Says::Failure)];
+    (0..4_usize, 0..8_usize, says).prop_map(|(left, polls, says)| Other { left, polls, says })
 }
 
 fn ops() -> impl Strategy<Value = Op> {
-    let goes = (inputs(), cuts()).prop_map(|(input, cut)| Second::Goes { input, cut });
-    let second = prop_oneof![3 => goes, 1 => (0..30_u64).prop_map(Second::OldSignal)];
     let windows = (1..3_u64, 5..30_u64, 1..=10_u64);
     let windows = windows.prop_map(|(groups, length, step)| Op::Windows {
         groups,
@@ -313,62 +787,104 @@ fn ops() -> impl Strategy<Value = Op> {
         step: step.min(length),
     });
     let merge = (inputs(), cuts(), any::<bool>());
+    let concat = (inputs(), cuts(), any::<bool>());
+    let concat = concat.prop_map(|(second, cut, is_kept)| Op::Concat {
+        second,
+        cut,
+        is_kept,
+    });
     prop_oneof![
         4 => (1..5_usize).prop_map(Op::Buffer),
-        2 => (0..4_u64).prop_map(Op::LeaveOut),
+        1 => (0..4_u64).prop_map(Op::LeaveOut),
+        3 => (0..60_u64).prop_map(Op::KeepBelow),
+        1 => (0..60_u64).prop_map(Op::FailAt),
         1 => (0..8_usize).prop_map(Op::Take),
         1 => (0..60_u64).prop_map(Op::TakeWhile),
+        2 => others().prop_map(Op::TakeUntil),
+        2 => others().prop_map(Op::WithLatest),
+        1 => prop::option::of(0..40_u64).prop_map(Op::JoinAsOf),
         1 => (1..4_usize).prop_map(Op::Chunks),
         1 => (1..4_usize).prop_map(Op::ChunksInGraph),
         2 => windows,
         1 => (1..3_u64, 1..20_u64).prop_map(|(groups, gap)| Op::Sessions { groups, gap }),
-        4 => second.prop_map(Op::Concat),
-        2 => merge.prop_map(|(input, cut, is_left)| Op::Merge { input, cut, is_left }),
+        4 => concat,
+        3 => merge.prop_map(|(input, cut, is_left)| Op::Merge { input, cut, is_left }),
     ]
 }
 
-fn chain(
+/// The chain, merged with a record at 0, then a `filter` that leaves out what is not below the limit.
+/// The windows of that show how far the input came, and have to be those of the model.
+fn check(
     first: &(Input, Option<u64>),
     ops: &[Op],
-    runtime: &TestRuntime,
-) -> (
-    Pipeline<impl Source<Key = u64, Record = u64> + use<>>,
-    Model,
-) {
-    let start = input(0, &first.0, first.1);
-    ops.iter().fold(start, |(stream, model), op| {
-        op.apply(stream, model, runtime)
-    })
+    (length, limit): (u64, u64),
+    seed: u64,
+    read_before: usize,
+) -> Result<(), TestCaseError> {
+    let runtime = TestRuntime::new(seed);
+    let chain = || {
+        let start = input(0, &first.0, first.1);
+        let chain = ops
+            .iter()
+            .fold(start, |chain, op| op.apply(chain, &runtime));
+        let zero = Op::Merge {
+            input: (vec![(0, What::Record(0, true))], 0),
+            cut: None,
+            is_left: false,
+        };
+        let chain = zero.apply(chain, &runtime);
+        chain.filter(move |key| *key < limit)
+    };
+    let all = chain();
+    let windows = all.stream.window(length).with_empty();
+    let windows = windows.accumulate(0, |n, _| *n += 1);
+    let windows = windows.map(|w| (w.end, w.value, w.is_complete));
+    let windows = collect(&runtime, windows);
+    let models = (all.models)()
+        .into_iter()
+        .map(|model| expected(&model, length));
+    let models: Vec<_> = models.collect();
+    prop_assert!(
+        models.contains(&windows),
+        "{windows:?} is none of {models:?}"
+    );
+
+    // The same for a group, and for windows that are attached to a stream that was read before.
+    let mut all = chain();
+    for _ in 0..read_before {
+        let Ok(Some(_)) = runtime.run(all.stream.try_next()) else {
+            return Ok(());
+        };
+    }
+    let windows = all.stream.group_by(|_| (), 1).window(length).with_empty();
+    let windows = windows.accumulate(0, |n, _| *n += 1);
+    let windows = windows.map(|((), w)| (w.end, w.value, w.is_complete));
+    let windows = collect(&runtime, windows);
+    let models = (all.models)().into_iter().filter_map(|mut model| {
+        model.items.drain(..model.after_records(read_before)?);
+        Some(expected(&model, length))
+    });
+    let models: Vec<_> = models.collect();
+    prop_assert!(
+        models.contains(&windows),
+        "{windows:?} is none of {models:?}"
+    );
+    Ok(())
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
+    #![proptest_config(ProptestConfig::with_cases(4000))]
 
     #[test]
     fn every_chain_knows_how_far_its_input_came(
         first in (inputs(), cuts()),
         ops in prop::collection::vec(ops(), 0..6),
-        length in 3..15_u64,
+        // Windows of one second without records show every time that the input came to.
+        length in prop_oneof![2 => Just(1), 1 => 3..15_u64],
+        limit in prop_oneof![1 => Just(1), 1 => 0..60_u64],
         seed in any::<u64>(),
         read_before in 0..3_usize,
     ) {
-        let runtime = TestRuntime::new(seed);
-        let (stream, model) = chain(&first, &ops, &runtime);
-        let windows = stream.window(length).with_empty().accumulate(0, |n, _| *n += 1);
-        let windows = windows.map(|w| (w.end, w.value, w.is_complete));
-        let windows: Vec<_> = runtime.run(windows.try_collect()).unwrap();
-        prop_assert_eq!(windows, expected(&model, length));
-
-        // The same for a group, and for windows that are attached to a stream that was read before.
-        let (mut stream, mut model) = chain(&first, &ops, &runtime);
-        for _ in 0..read_before.min(model.items.len()) {
-            let (key, _) = model.items.remove(0);
-            prop_assert_eq!(runtime.run(stream.try_next()).unwrap(), Some(key));
-        }
-        let windows = stream.group_by(|_| (), 1).window(length).with_empty();
-        let windows = windows.accumulate(0, |n, _| *n += 1);
-        let windows = windows.map(|((), w)| (w.end, w.value, w.is_complete));
-        let windows: Vec<_> = runtime.run(windows.try_collect()).unwrap();
-        prop_assert_eq!(windows, expected(&model, length));
+        check(&first, &ops, (length, limit), seed, read_before)?;
     }
 }

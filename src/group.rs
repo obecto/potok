@@ -332,11 +332,13 @@ pub trait PerGroup<K, T> {
     /// ends because it has had none. Another record can only make this later.
     fn due(&self, _: &Self::State, idle: Option<&K>) -> Option<K>;
 
-    /// Called when that time has come. Gives the result, and whether the group is over. `came_to` says
-    /// whether the input came to a time that is not later than this one.
+    /// Called when that time, `due`, has come. `time` is how far the stream is by now, which can be
+    /// later. Gives the result, and whether the group is over. `came_to` says whether the input came to
+    /// a time that is not later than `due`.
     fn end(
         &mut self,
         state: &mut Self::State,
+        due: &K,
         time: &K,
         came_to: impl FnOnce(&K) -> bool,
         idle: Option<&K>,
@@ -391,6 +393,7 @@ where
         &mut self,
         _: &mut A,
         _: &K,
+        _: &K,
         _: impl FnOnce(&K) -> bool,
         _: Option<&K>,
     ) -> Result<(Option<U>, bool), ErrorKind> {
@@ -436,6 +439,7 @@ impl<K: Clone, T> PerGroup<K, T> for Filling {
     fn end(
         &mut self,
         chunk: &mut Vec<T>,
+        _: &K,
         _: &K,
         _: impl FnOnce(&K) -> bool,
         _: Option<&K>,
@@ -595,7 +599,7 @@ where
             self.filling -= usize::from(self.each.is_filling(&group.state));
             let came_to = |time: &K| came_to(&self.source, time);
             let (state, idle) = (&mut group.state, group.idle.as_ref());
-            let result = self.each.end(state, &listed, came_to, idle);
+            let result = self.each.end(state, &listed, time, came_to, idle);
             let (value, is_over) =
                 result.map_err(|kind| Error::new(kind, self.each.step()).at_key(time))?;
             output = value.map(|value| {

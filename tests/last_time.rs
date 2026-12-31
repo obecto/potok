@@ -110,6 +110,52 @@ fn a_window_that_was_cut_short_brings_no_empty_ones() {
     assert_eq!(minutes(short), [(60, 1, false), (far, 1, false)]);
 }
 
+/// The windows that the input never came to do not cost any time, however many there are.
+#[test]
+fn a_window_that_was_cut_short_can_be_very_long() {
+    let short = |length| {
+        let long = seconds([5]).window(length).records(9).map(|w| w.end);
+        seconds([5]).merge(long)
+    };
+    support::within_limit(move || {
+        for length in [77_400, 774_000, 1 << 50] {
+            let far = length / 60 * 60 + 60;
+            let expected = [(60, 1, false), (far, 1, false)];
+            assert_eq!(minutes(short(length)), expected);
+
+            // One group, and then two of them. The other one has nothing more to say.
+            let count = |input: Pipeline<BoxedEvents>, groups| {
+                let groups = input.group_by(move |x| x % groups, 2).window(60).every(20);
+                let windows = groups.with_empty().accumulate(0, |count, _| *count += 1);
+                let windows = windows.map(|(group, w)| (group, w.end, w.value, w.is_complete));
+                let windows: Vec<_> = TestRuntime::new(0).run(windows.try_collect()).unwrap();
+                windows
+            };
+            let first = length / 20 * 20 + 20;
+            let last = |group| [0, 20, 40].map(|more| (group, first + more, 1, false));
+            let one = [vec![(0, 60, 1, false)], last(0).to_vec()].concat();
+            assert_eq!(count(short(length).boxed(), 1), one);
+            let two = [vec![(1, 60, 1, false)], last(0).to_vec()].concat();
+            assert_eq!(count(short(length).boxed(), 2), two);
+        }
+    });
+}
+
+/// A group is over at its time, also if that is among the windows that the input never came to.
+#[test]
+fn an_idle_group_ends_while_windows_are_passed_over() {
+    let long = seconds([5, 20]).window(1 << 50).records(9).map(|w| w.end);
+    let input = seconds([4, 7]).merge(long);
+    // There is room for the group of the last record only if one of the others is over by then.
+    let groups = input.group_by(|x| *x, 2).idle(500).window(60).with_empty();
+    let windows = groups.records(9).map(|(_, w)| (w.end, w.is_complete));
+    support::within_limit(move || {
+        let windows: Vec<_> = TestRuntime::new(0).run(windows.try_collect()).unwrap();
+        let far = (1 << 50) / 60 * 60 + 60;
+        assert_eq!(windows, [(60, false), (60, false), (far, false)]);
+    });
+}
+
 /// Every step that keeps the keys passes the time on.
 #[test]
 fn every_step_passes_the_time_on() {
@@ -613,4 +659,183 @@ fn the_time_does_not_go_back_in_the_second_stream_of_concat() {
     );
     assert_eq!(minutes(first().concat(left_out(40))), CUT_SHORT);
     assert_eq!(minutes(first().concat(left_out(70))), [(60, 1, true)]);
+}
+
+/// The minutes that come out before the error at the end.
+fn minutes_before_an_error<T>(
+    runtime: &TestRuntime,
+    input: Pipeline<impl Source<Key = u64, Record = T>>,
+) -> Vec<(u64, u32, bool)> {
+    let windows = input.window(60).with_empty();
+    let mut windows = windows.accumulate(0, |count, _| *count += 1);
+    let mut all = vec![];
+    runtime.run(async {
+        while let Ok(window) = windows.try_next().await {
+            let w = window.expect("an error comes at the end");
+            all.push((w.end, w.value, w.is_complete));
+        }
+    });
+    all
+}
+
+/// The window ends at 130, but its input at 11. The other input came to 130 before it failed.
+#[test]
+fn an_error_that_waits_does_not_take_back_the_time() {
+    let long = || seconds([11]).window(130).records(1).map(|w| w.end);
+    let check = |runtime: &TestRuntime, failing: Pipeline<BoxedEvents>| {
+        let windows = minutes_before_an_error(runtime, long().merge(failing));
+        assert_eq!(windows, TO_130);
+    };
+    let fails = |second| match second {
+        140 => Err("bad"),
+        _ => Ok(second),
+    };
+    let all = || stream::iter([10_u64, 130, 140]).keyed(|second| *second);
+    let input = || all().filter(|second| *second != 130);
+    let runtime = TestRuntime::new(0);
+    check(&runtime, input().try_map(fails).boxed());
+    check(&runtime, input().try_map(fails).map(|x| x).boxed());
+    for seed in 0..20 {
+        let runtime = TestRuntime::new(seed);
+        let buffer = |input: Pipeline<BoxedEvents>| input.buffer_on(1, runtime.clone());
+        check(&runtime, buffer(input().try_map(fails).boxed()).boxed());
+        // Here the step after the buffer fails.
+        check(&runtime, buffer(input().boxed()).try_map(fails).boxed());
+    }
+}
+
+/// The key of an error says nothing about the input.
+#[test]
+fn an_error_with_a_late_key_does_not_move_the_time() {
+    let long = || seconds([11]).window(130).records(1).map(|w| w.end);
+    let failing =
+        || seconds([10]).merge(long().map(|end| end + 1).try_map(|_| Err::<u64, _>("bad")));
+    let windows = minutes_before_an_error(&TestRuntime::new(0), long().merge(failing()));
+    assert_eq!(windows, CUT_SHORT);
+}
+
+/// While `take_until` and `with_latest_from` wait for the next item, the source leaves out others.
+#[test]
+fn an_early_end_does_not_depend_on_what_was_left_out_since() {
+    let input = || {
+        let more = stream::iter([Record(130, 130)]).chain(stream::pending());
+        let input = cut_short().concat(potok::from_events(more));
+        input.filter(|second| *second < 130)
+    };
+    let below_60 = |second: &u64| *second < 60;
+    let expected = [(60, 4, false)];
+    for polls in 6..9 {
+        let until = input().take_until(after(polls));
+        assert_eq!(minutes(until.filter(below_60)), expected);
+
+        // Without any value, no pair is possible, so only the time is left.
+        let mut left = polls;
+        let nothing = stream::poll_fn(move |cx| {
+            cx.waker().wake_by_ref();
+            left -= 1;
+            match left {
+                0 => Poll::Ready(None::<()>),
+                _ => Poll::Pending,
+            }
+        });
+        let pairs = input().with_latest_from(nothing.pipeline());
+        let pairs = pairs.map(|(second, ())| second);
+        assert_eq!(minutes(seconds([10]).merge(pairs)), CUT_SHORT);
+    }
+    // An error of the other stream. At 61, the first input goes on before it.
+    let windows =
+        seconds([61]).merge(input().take_until(after(6).try_map(|()| Err::<(), _>("bad"))));
+    let windows = minutes_before_an_error(&TestRuntime::new(0), windows);
+    assert_eq!(windows, [(60, 4, true)]);
+}
+
+/// The last key of the first stream is 61, but its input was at 52. What it left out at the end comes
+/// after that, and counts only if the second stream has nothing at all.
+#[test]
+fn what_the_first_stream_of_concat_left_out_at_its_end_does_not_count() {
+    let below_60 = |second: &u64| *second < 60;
+    let first = || cut_short().concat(left_out(130));
+    let alone = [(60, 4, true), (120, 0, true)];
+    assert_eq!(minutes(first().concat(nothing()).filter(below_60)), alone);
+    for seconds in [events(vec![CompleteTo(40)]), left_out(40)] {
+        let input = first().concat(seconds).filter(below_60);
+        assert_eq!(minutes(input), [(60, 4, false)]);
+    }
+    for seed in 0..20 {
+        let runtime = TestRuntime::new(seed);
+        let first = first().buffer_on(1, runtime.clone());
+        let input = first.concat(events(vec![CompleteTo(40)]));
+        let input = input.filter(below_60);
+        assert_eq!(minutes_with(&runtime, input), [(60, 4, false)]);
+    }
+}
+
+/// A signal after the windows that were cut short shows that the input went on. The program has read
+/// this stream to its end, so the merge has no signal, only the time.
+#[test]
+fn an_early_end_counts_a_signal_after_windows_that_were_cut_short() {
+    let signal = stream::iter([CompleteTo(130)]).chain(stream::pending());
+    let input = cut_short().concat(potok::from_events(signal));
+    let mut input = input.take_until(after(8)).boxed();
+    let runtime = TestRuntime::new(0);
+    while runtime.run(input.try_next()).unwrap().is_some() {}
+    let both = [(60, 4, true), (120, 1, true)];
+    assert_eq!(minutes(input.merge(cut_short())), both);
+}
+
+/// The program can read a record before it combines the stream with another one.
+#[test]
+fn what_a_stream_gave_before_it_was_combined_does_not_move_the_time() {
+    let read = |mut stream: Pipeline<BoxedEvents>, count| {
+        for _ in 0..count {
+            TestRuntime::new(0).run(stream.try_next()).unwrap().unwrap();
+        }
+        stream
+    };
+    let second = read(events(vec![Record(65, 65), Record(100, 100)]), 1);
+    let input = cut_short().concat(second);
+    assert_eq!(minutes(input), [(60, 4, false), (120, 2, false)]);
+
+    // The merge stops at 5, although the other input is at 50.
+    let other = events(vec![Record(30, 30)]).concat(events(vec![Record(50, 50)]));
+    let input = seconds([5]).merge(read(other.boxed(), 2)).take(1);
+    assert_eq!(tens_of(input), [(10, false)]);
+}
+
+/// The other input has only one window, which is read first. It ends at 60, and its input at 42.
+#[test]
+fn an_early_end_after_a_merge_does_not_count_the_other_input() {
+    let runtime = TestRuntime::new(0);
+    let window = || seconds([42]).window(60).records(9).map(|w| w.end);
+    assert_eq!(tens_of(seconds([5]).merge(window()).take(1)), [(10, false)]);
+    let buffered = window().buffer_on(1, runtime.clone());
+    let windows = seconds([5]).merge(buffered).take(1).window(10).records(9);
+    let window = runtime.run(windows.try_collect::<Vec<_>>()).unwrap();
+    assert_eq!(window.len(), 1);
+    assert!(!window[0].is_complete);
+}
+
+fn tens_of(input: Pipeline<impl Source<Key = u64, Record = u64>>) -> Vec<(u64, bool)> {
+    let tens = input.window(10).records(9).map(|w| (w.end, w.is_complete));
+    TestRuntime::new(0).run(tens.try_collect()).unwrap()
+}
+
+/// The key 60 passes over some windows of the other group. Of those that contain it, none is lost.
+#[test]
+fn windows_that_go_on_after_a_window_that_was_cut_short_come_out() {
+    let short = seconds([50]).window(60).records(9).map(|w| w.end);
+    let input = seconds([5]).merge(short);
+    let input = input.concat(events(vec![CompleteTo(100)]));
+    let windows = input.group_by(|x| *x, 2).window(20).every(10).with_empty();
+    let windows = windows.accumulate(0, |count, _| *count += 1);
+    let windows = windows.map(|(group, w)| (group, w.end, w.value, w.is_complete));
+    let mut windows: Vec<_> = TestRuntime::new(0).run(windows.try_collect()).unwrap();
+    windows.retain(|(group, ..)| *group == 5);
+    let ends: Vec<_> = windows
+        .iter()
+        .map(|(_, end, count, _)| (*end, *count))
+        .collect();
+    let empty = [30, 40, 50, 70, 80, 90, 100].map(|end| (end, 0));
+    assert_eq!(ends, [&[(20, 1)][..], &empty].concat());
+    assert!(windows.iter().all(|(.., is_complete)| *is_complete));
 }

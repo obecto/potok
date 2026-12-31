@@ -22,14 +22,14 @@ use crate::event::{Event, EventResult, Key};
 use crate::pipeline::Fused;
 use crate::runtime::Runtime;
 use crate::turn::Turn;
-use crate::watch::{BufferState, Meter, Source, Steps, at_most, came_to};
+use crate::watch::{BufferState, Meter, Source, Steps, at_most, behind};
 
 /// What the writer sends to the reader.
 enum Message<K, T> {
-    /// An item whose input came at least as far as its key, or an error.
+    /// An item whose input came at least as far as its key.
     Item(EventResult<K, T>),
-    /// An item with a key that its input never came to, and the [last time](Source::last_time) that
-    /// it did come to.
+    /// An error, or an item with a key that its input never came to, and the
+    /// [last time](Source::last_time) that it did come to.
     Beyond(Box<(EventResult<K, T>, Option<K>)>),
     /// The end, with the last time of the input.
     End(Option<K>),
@@ -112,7 +112,8 @@ pub(crate) struct Buffer<S, K, T, R> {
     step: Step,
     /// The steps up to this one. They are listed at the start, because the source moves to a task.
     steps: Steps,
-    /// How far the input had come with the last message, unless that was as far as its key.
+    /// How far the input had come with the last message. `None` if that was as far as the key of the
+    /// record in it, which the reader has.
     last_time: Option<Option<K>>,
 }
 
@@ -203,9 +204,11 @@ where
     }
 
     fn last_time<'a>(&'a self, limit: Option<&'a K>) -> Option<&'a K> {
-        match &self.last_time {
-            Some(last) => last.as_ref().map(|last| at_most(last, limit)),
-            None => limit,
+        match (&self.last_time, &self.state) {
+            (Some(last), _) => last.as_ref().map(|last| at_most(last, limit)),
+            // Without a limit, a later step has failed with the last record.
+            (None, State::Running(reader)) => limit.or(reader.unfinished.as_ref()),
+            (None, State::Idle(_)) => None,
         }
     }
 }
@@ -250,13 +253,18 @@ where
         let last = !matches!(item, Some(Ok(_)));
         let message = match item {
             None => Message::End(source.last_time(None).cloned()),
-            Some(item) => match &item {
-                Ok(Event::Record(key, _) | Event::CompleteTo(key)) if !came_to(&source, key) => {
-                    let last = source.last_time(Some(key)).cloned();
-                    Message::Beyond(Box::new((item, last)))
+            Some(item) => {
+                let behind = match &item {
+                    Ok(Event::Record(key, _) | Event::CompleteTo(key)) => {
+                        behind(&source, key).map(Some)
+                    }
+                    Err(_) => Some(source.last_time(None).cloned()),
+                };
+                match behind {
+                    None => Message::Item(item),
+                    Some(last) => Message::Beyond(Box::new((item, last))),
                 }
-                _ => Message::Item(item),
-            },
+            }
         };
         let reader_was_waiting = writer.send(message);
         if last {

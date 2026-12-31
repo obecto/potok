@@ -217,6 +217,41 @@ fn a_window_that_does_not_end() {
         let (source, taken) = endless(|x| x);
         let session = source.keyed(|x| *x).session(2);
         gives_way("session", session.accumulate((), |_, _| ()), &taken);
+
+        let (source, taken) = endless(|x| x);
+        let window = source
+            .keyed(|x| *x)
+            .graph(|x| x.window(usize::MAX).accumulate((), |_, _| ()));
+        gives_way("window in a graph", window, &taken);
+    });
+}
+
+/// One record ends all the empty windows before it, whether something reads them or not.
+#[test]
+fn a_long_gap_in_a_graph() {
+    within_limit(|| {
+        for keep in [false, true] {
+            let ends = stream::iter([0, COUNT]).keyed(|x| *x).graph(|r| {
+                let windows = r.window(1).with_empty().accumulate((), |_, _| ());
+                let longer = r.window(3).with_empty().accumulate((), |_, _| ());
+                windows.combine_latest(longer).filter(move |_| keep)
+            });
+            let mut ends = pin!(ends);
+            let (mut seen, mut in_a_row, mut pauses) = (0, 0, 0);
+            loop {
+                match ends
+                    .as_mut()
+                    .poll_next(&mut Context::from_waker(noop_waker_ref()))
+                {
+                    Poll::Ready(None) => break,
+                    Poll::Ready(Some(_)) => (seen, in_a_row) = (seen + 1, in_a_row + 1),
+                    Poll::Pending => (in_a_row, pauses) = (0, pauses + 1),
+                }
+                assert!(in_a_row < TOO_MANY, "{in_a_row} windows in a row");
+            }
+            assert!(pauses > COUNT / TOO_MANY, "{pauses} pauses");
+            assert_eq!(seen > 0, keep);
+        }
     });
 }
 

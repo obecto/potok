@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -16,6 +16,9 @@ use crate::pipeline::Fused;
 use crate::select::{after, from_the_first_other, not_among_the_last};
 use crate::turn::Turn;
 use crate::watch::{Source, Steps};
+
+mod windows;
+pub use windows::{SessionHandle, WindowHandle};
 
 /// One point in a [`graph`](crate::Pipeline::graph): the input, or the result of a step.
 ///
@@ -256,12 +259,16 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
     /// Puts every `size` records into a list. The last one can be shorter.
     ///
     /// For the other branches the records that only fill a chunk are left out, as with
-    /// [`filter`](Self::filter). When the input ends, the unfinished chunks of all branches go
-    /// through the graph together. Their results have the key of the last record that the graph
-    /// received.
+    /// [`filter`](Self::filter).
+    ///
+    /// When the input ends, an unfinished chunk goes on as soon as nothing before it can add to it any
+    /// more: at once, or after the last window that can. It has the key of the last record that the
+    /// graph received, or of the last window that ended if that is later.
     ///
     /// A [`CompleteTo`](crate::Event::CompleteTo) that comes while any chunk is filling waits for the
-    /// next record that the graph receives or for the end of the input.
+    /// next record that the graph receives or for the end of the input. Until then, windows still end
+    /// up to its time, but only as long as every chunk that is filling can get something from a window
+    /// before it.
     ///
     /// ```
     /// use futures::TryStreamExt;
@@ -288,15 +295,16 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
         let (input, items_of) = (self.slot, self.items_of);
         let mut program = self.graph.0.borrow_mut();
         let output = program.connect::<T, Vec<T>>(input);
+        let place = program.add_keeper(input, output);
         let mut chunk = Vec::new();
         program.add(Step::here("chunks"), move |slots| {
             if let Some(value) = slots.take::<T>(input) {
-                slots.filling += usize::from(chunk.is_empty());
                 chunk.push(value);
             }
-            let last = slots.finish == Some(items_of) && !chunk.is_empty();
-            let value = (last || chunk.len() == size).then(|| std::mem::take(&mut chunk));
-            slots.filling -= usize::from(value.is_some());
+            let is_last = slots.finish == Some(items_of) && slots.is_at_rest(place, None);
+            let is_over = chunk.len() == size || is_last && !chunk.is_empty();
+            let value = is_over.then(|| std::mem::take(&mut chunk));
+            slots.keepers[place].has_records = !chunk.is_empty();
             slots.put(output, value);
             Ok(())
         });
@@ -474,9 +482,9 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
     ///
     /// # Panics
     ///
-    /// When exactly one of the branches went through [`flatten`](Self::flatten), or both went
-    /// through a different one, while the graph is built. One branch then has several records where
-    /// the other has a single one, and there is no "same record" at which they could meet.
+    /// When exactly one of the branches went through [`flatten`](Self::flatten) since its last window,
+    /// or both went through a different one, while the graph is built. One branch then has several
+    /// records where the other has a single one, and there is no "same record" at which they could meet.
     #[track_caller]
     pub fn combine_latest<U, N>(self, other: Handle<'g, K, U, N>) -> Handle<'g, K, (T, U)>
     where
@@ -545,13 +553,15 @@ impl<'g, K: Key, T: Clone + Send + 'static, M> Handle<'g, K, T, M> {
     {
         assert!(
             self.items_of == other.items_of,
-            "`{operator}` joins branches that went through different `flatten` steps; \
-             flatten before the branches split or after they meet"
+            "`{operator}` joins branches that went through different `flatten` steps since their last \
+             window; flatten before the branches split or after they meet"
         );
         let (left, right) = (self.slot, other.slot);
         let mut program = self.graph.0.borrow_mut();
         program.slots.add_use::<U>(right);
         let output = program.connect::<T, V>(left);
+        let others = program.before[right].clone();
+        program.before[output].extend(others);
         program.add(Step::here(operator), move |slots| {
             let value = f(slots.take::<T>(left), slots.take::<U>(right));
             slots.put(output, value);
@@ -751,15 +761,31 @@ struct Program<K> {
     slots: Slots<K>,
     /// The `flatten` steps.
     flattens: Vec<usize>,
-    /// How many passes there were after the end of the input.
-    finished: usize,
+    /// The next passes after the end of the input, for the unfinished chunks of records, or for those
+    /// of the items of a `flatten`.
+    passes: VecDeque<Option<usize>>,
+    /// The `chunks` and window steps before each slot.
+    before: Vec<BTreeSet<usize>>,
 }
 
 impl<K: Key> Program<K> {
     /// Adds a slot for the result of a step that reads `input`.
     fn connect<T: Send + 'static, U: Send + 'static>(&mut self, input: usize) -> usize {
         self.slots.add_use::<T>(input);
+        self.before.push(self.before[input].clone());
         self.slots.add::<U>()
+    }
+
+    /// Adds a `chunks` or window step to the ones that keep records. Returns its place there.
+    fn add_keeper(&mut self, input: usize, output: usize) -> usize {
+        let place = self.slots.keepers.len();
+        self.slots.keepers.push(Keeper {
+            end: None,
+            has_records: false,
+            feeders: self.before[input].iter().copied().collect(),
+        });
+        self.before[output].insert(place);
+        place
     }
 
     fn add(
@@ -786,13 +812,13 @@ impl<K: Key> Program<K> {
             if let Err(cause) = (node.run)(&mut self.slots) {
                 match &mut node.on_error {
                     Some(handle) => {
-                        let error = Error::caused_by(node.step, cause).at_key(self.slots.key());
+                        let error = Error::caused_by(node.step, cause).at_key(self.slots.now());
                         handle(error, &mut self.slots)
                             // An error that `handle` made itself has no key yet.
-                            .map_err(|error| error.at_key(self.slots.key()))?;
+                            .map_err(|error| error.at_key(self.slots.now()))?;
                     }
                     None => {
-                        return Err(Error::step_failed(node.step, cause).at_key(self.slots.key()));
+                        return Err(Error::step_failed(node.step, cause).at_key(self.slots.now()));
                     }
                 }
             }
@@ -801,19 +827,27 @@ impl<K: Key> Program<K> {
         Ok(self.slots.slot::<U>(output).value.take())
     }
 
-    /// After the end of the input: prepares the next pass in which unfinished chunks go on. Returns
-    /// whether there is one.
+    /// After the end of the input, which came as far as `last`: prepares the next pass. Returns whether
+    /// there is one.
     ///
-    /// The first pass is for the chunks of records, and each one after it for the chunks of the items
-    /// of one `flatten`. By then the chunks before that step have gone through it.
-    fn finish(&mut self) -> bool {
-        if self.slots.filling == 0 {
-            return false;
+    /// Windows go on in the order of their ends, and a chunk as soon as nothing can be added to it.
+    fn finish(&mut self, last: Option<&K>) -> bool {
+        self.slots.came = last.cloned();
+        self.slots.next_time = None;
+        if self.passes.is_empty() && self.slots.has_last_chunk(None) {
+            // By the pass for the items of a `flatten`, the chunks before that step have gone on.
+            self.passes.push_back(None);
+            self.passes.extend(self.flattens.iter().copied().map(Some));
         }
-        let mut passes = std::iter::once(None).chain(self.flattens.iter().copied().map(Some));
-        self.slots.finish = passes.nth(self.finished);
-        self.finished += 1;
-        self.slots.finish.is_some()
+        self.slots.finish = self.passes.pop_front();
+        if self.slots.finish.is_some() {
+            return true;
+        }
+        let Some(end) = self.slots.first_end(None) else {
+            return false;
+        };
+        self.slots.time = Some(end);
+        true
     }
 
     /// Continues the innermost `flatten` that still has items. Returns whether there is one.
@@ -826,17 +860,34 @@ impl<K: Key> Program<K> {
 /// The values that the steps of a graph pass to each other while one record goes through it.
 struct Slots<K> {
     values: Vec<Box<dyn Any + Send>>,
-    /// The key of the record that is going through the graph.
-    key: Option<K>,
     /// The `flatten` whose next item goes through the graph now.
     resume: Option<usize>,
     /// The `flatten` steps that may still have items, the innermost last.
     unfinished: Vec<usize>,
-    /// How many `chunks` steps have an unfinished chunk.
-    filling: usize,
-    /// Set after the end of the input: the unfinished chunks go on whose records are the items of this
-    /// `flatten`, or `Some(None)` for those that are not after one. They get no more records then.
+    /// Set after the end of the input, in a pass for unfinished chunks: the `flatten` whose items they
+    /// have, or `Some(None)` for those that are not after one.
     finish: Option<Option<usize>>,
+    /// The time of this pass: the key of the record, or the end of a window.
+    time: Option<K>,
+    /// In a pass in which a window ends: the time of the next item, if there is one.
+    next_time: Option<K>,
+    /// In such a pass: how far the input came. That can be less than `next_time`, if the next item is
+    /// itself a window that was cut short.
+    came: Option<K>,
+    /// The `chunks` and window steps.
+    keepers: Vec<Keeper<K>>,
+}
+
+/// What a `chunks` step or a window step keeps for a later pass.
+struct Keeper<K> {
+    /// The end of its first window. A `chunks` step has none.
+    end: Option<K>,
+    /// Whether there are records in that window or in the chunk. An empty window does not come out if
+    /// the input does not go on to its end.
+    has_records: bool,
+    /// The steps of this kind that are before it. While one of them keeps something, more can come from
+    /// it without another record.
+    feeders: Vec<usize>,
 }
 
 struct Slot<T> {
@@ -846,9 +897,94 @@ struct Slot<T> {
     left: usize,
 }
 
+impl<K> Keeper<K> {
+    /// Whether this is a chunk with records.
+    fn is_filling(&self) -> bool {
+        self.end.is_none() && self.has_records
+    }
+}
+
 impl<K: Key> Slots<K> {
-    fn key(&self) -> &K {
-        self.key.as_ref().expect("a record set the key")
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            resume: None,
+            unfinished: Vec::new(),
+            finish: None,
+            time: None,
+            next_time: None,
+            came: None,
+            keepers: Vec::new(),
+        }
+    }
+
+    /// The time of this pass.
+    fn now(&self) -> &K {
+        self.time.as_ref().expect("a pass has a time")
+    }
+
+    /// Whether the input came to this time. Only for a pass in which a window ends.
+    fn came_to(&self, time: &K) -> bool {
+        let came = self.came.as_ref();
+        came.is_some_and(|came| !time.is_later(came))
+    }
+
+    /// Whether the time came to this end: with `time`, or without one, by the end of the input.
+    fn is_reached(&self, end: &K, time: Option<&K>) -> bool {
+        match time {
+            Some(time) => !end.is_later(time),
+            None => self.came_to(end),
+        }
+    }
+
+    /// The first end of a window that comes out by `time`, or without one, after the end of the
+    /// input.
+    fn first_end(&self, time: Option<&K>) -> Option<K> {
+        let ends = self.keepers.iter().filter_map(|keeper| {
+            let end = keeper.end.as_ref()?;
+            let is_cut_short = time.is_none() && keeper.has_records;
+            (is_cut_short || self.is_reached(end, time)).then_some(end)
+        });
+        let first = ends.reduce(|first, end| if first.is_later(end) { end } else { first });
+        first.cloned()
+    }
+
+    /// Whether nothing before this step can add to it any more, if the input ends now and came to
+    /// `time`. In a pass, the chunks before it have gone on already.
+    fn is_at_rest(&self, place: usize, time: Option<&K>) -> bool {
+        self.keepers[place].feeders.iter().all(|feeder| {
+            let Keeper {
+                end, has_records, ..
+            } = &self.keepers[*feeder];
+            !has_records && !end.as_ref().is_some_and(|end| self.is_reached(end, time))
+        })
+    }
+
+    /// Whether a chunk is filling that is at rest, so its time has come if the input ends now.
+    fn has_last_chunk(&self, time: Option<&K>) -> bool {
+        let mut chunks = (0..self.keepers.len()).filter(|place| self.keepers[*place].is_filling());
+        chunks.any(|place| self.is_at_rest(place, time))
+    }
+
+    fn is_filling(&self) -> bool {
+        self.keepers.iter().any(Keeper::is_filling)
+    }
+
+    /// Prepares a pass for the next windows that end before this item goes on, if there are any.
+    fn prepare_end<T>(&mut self, next: Option<&Event<K, T>>, signal: Option<&K>) -> bool {
+        let (time, until) = match next {
+            None => return false,
+            Some(Event::Record(time, _)) => (time, signal.unwrap_or(time)),
+            // If the input ended now, that chunk would go on next, with the key of the last pass.
+            Some(Event::CompleteTo(time)) if self.has_last_chunk(Some(time)) => return false,
+            Some(Event::CompleteTo(time)) => (time, time),
+        };
+        let Some(end) = self.first_end(Some(until)) else {
+            return false;
+        };
+        self.time = Some(end);
+        self.next_time = Some(time.clone());
+        true
     }
 
     fn add<T: Send + 'static>(&mut self) -> usize {
@@ -892,15 +1028,15 @@ pub(crate) struct Graph<S, K, T, U> {
     source: Fused<S>,
     program: Program<K>,
     output: usize,
+    /// The last item that was read, until a signal and the windows before it have gone on.
+    next: Option<Event<K, T>>,
     /// The latest signal that came while a chunk was filling. It goes on before the next record,
     /// which is later, so its results are later too. At the end of the input it goes on last, and
     /// after an error not at all.
     signal: Option<K>,
-    /// Whether the next record is in the first slot already, because a signal went on before it.
-    has_record: bool,
     ended: bool,
     turn: Turn,
-    _marker: PhantomData<fn(T) -> U>,
+    _marker: PhantomData<fn() -> U>,
 }
 
 impl<S, K, T, U> Graph<S, K, T, U>
@@ -913,20 +1049,14 @@ where
         source: Fused<S>,
         build: impl for<'g> FnOnce(Handle<'g, K, T>) -> Handle<'g, K, U, M>,
     ) -> Self {
-        let mut slots = Slots {
-            values: Vec::new(),
-            key: None,
-            resume: None,
-            unfinished: Vec::new(),
-            filling: 0,
-            finish: None,
-        };
+        let mut slots = Slots::new();
         let input = slots.add::<T>();
         let builder = Builder(RefCell::new(Program {
             nodes: Vec::new(),
             slots,
             flattens: Vec::new(),
-            finished: 0,
+            passes: VecDeque::new(),
+            before: vec![BTreeSet::new()],
         }));
         let input = Handle {
             graph: &builder,
@@ -942,8 +1072,8 @@ where
             source,
             program,
             output,
+            next: None,
             signal: None,
-            has_record: false,
             ended: false,
             turn: Turn::default(),
             _marker: PhantomData,
@@ -965,12 +1095,39 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         loop {
-            if std::mem::take(&mut this.has_record) {
-                // It only had to wait for the signal.
-            } else if this.program.resume() {
+            if this.program.resume() {
                 this.program.slots.put::<T>(0, None);
+            } else if this
+                .program
+                .slots
+                .prepare_end(this.next.as_ref(), this.signal.as_ref())
+            {
+                // The next item waits until the windows that end before it have gone on.
+                let last = this.source.last_time(this.program.slots.next_time.as_ref());
+                this.program.slots.came = last.cloned();
+                this.program.slots.put::<T>(0, None);
+            } else if this.next.is_some() {
+                match this.next.take() {
+                    Some(Event::Record(key, value)) => {
+                        if let Some(signal) = this.signal.take() {
+                            this.next = Some(Event::Record(key, value));
+                            return Poll::Ready(Some(Ok(Event::CompleteTo(signal))));
+                        }
+                        this.program.slots.time = Some(key);
+                        this.program.slots.put(0, Some(value));
+                    }
+                    Some(Event::CompleteTo(key)) => {
+                        if !this.program.slots.is_filling() {
+                            return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
+                        }
+                        keep_later(&mut this.signal, key);
+                        ready!(this.turn.poll_go_on(cx));
+                        continue;
+                    }
+                    None => continue,
+                }
             } else if this.ended {
-                if !this.program.finish() {
+                if !this.program.finish(this.source.last_time(None)) {
                     let signal = this.signal.take().map(Event::CompleteTo);
                     return Poll::Ready(signal.map(Ok));
                 }
@@ -978,19 +1135,17 @@ where
             } else {
                 match ready!(Pin::new(&mut this.source).poll_next(cx)) {
                     Some(Ok(Event::Record(key, value))) => {
-                        this.program.slots.put(0, Some(value));
-                        this.program.slots.key = Some(key);
-                        if let Some(signal) = this.signal.take() {
-                            this.has_record = true;
-                            return Poll::Ready(Some(Ok(Event::CompleteTo(signal))));
+                        if this.signal.is_some()
+                            || this.program.slots.first_end(Some(&key)).is_some()
+                        {
+                            this.next = Some(Event::Record(key, value));
+                            continue;
                         }
+                        this.program.slots.time = Some(key);
+                        this.program.slots.put(0, Some(value));
                     }
                     Some(Ok(Event::CompleteTo(key))) => {
-                        if this.program.slots.filling == 0 {
-                            return Poll::Ready(Some(Ok(Event::CompleteTo(key))));
-                        }
-                        keep_later(&mut this.signal, key);
-                        ready!(this.turn.poll_go_on(cx));
+                        this.next = Some(Event::CompleteTo(key));
                         continue;
                     }
                     Some(Err(error)) => return Poll::Ready(Some(Err(error))),
@@ -1002,7 +1157,7 @@ where
             }
             match this.program.run::<U>(this.output) {
                 Ok(Some(value)) => {
-                    let key = this.program.slots.key().clone();
+                    let key = this.program.slots.now().clone();
                     return Poll::Ready(Some(Ok(Event::Record(key, value))));
                 }
                 Ok(None) => ready!(this.turn.poll_go_on(cx)),

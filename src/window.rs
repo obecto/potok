@@ -82,13 +82,13 @@ impl<K, V> Open<K, V> {
 /// What to keep of which periods. It knows nothing of streams: the caller says which time has come,
 /// and gets the windows that end up to it.
 pub struct Summary<K: Time, T, E, F> {
-    shape: Shape<K>,
+    pub(crate) shape: Shape<K>,
     /// Gives the value of a window without records.
-    empty: E,
+    pub(crate) empty: E,
     /// Set if a record can belong to several windows.
-    copy: Option<CopyOf<T>>,
-    add: F,
-    step: Step,
+    pub(crate) copy: Option<CopyOf<T>>,
+    pub(crate) add: F,
+    pub(crate) step: Step,
 }
 
 impl<K, T, V, E, F> Summary<K, T, E, F>
@@ -403,12 +403,12 @@ where
     }
 }
 
-fn is_zero<K: Time>(distance: &K::Distance) -> bool {
+pub(crate) fn is_zero<K: Time>(distance: &K::Distance) -> bool {
     *distance == K::Distance::default()
 }
 
 /// `Clone::clone` of a record, so that only [`Windows::every`] asks for it.
-type CopyOf<T> = fn(&T) -> T;
+pub(crate) type CopyOf<T> = fn(&T) -> T;
 
 /// What windows can be made of: a [`Pipeline`], or its [`Groups`](crate::Groups).
 pub trait WindowInput {
@@ -705,7 +705,9 @@ where
 }
 
 #[track_caller]
-fn push_up_to<T>(capacity: usize) -> impl FnMut(&mut Vec<T>, T) -> Result<(), ErrorKind> {
+pub(crate) fn push_up_to<T>(
+    capacity: usize,
+) -> impl FnMut(&mut Vec<T>, T) -> Result<(), ErrorKind> {
     assert!(capacity > 0, "a window needs room for at least one record");
     move |records, value| {
         if records.len() == capacity {

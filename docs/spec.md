@@ -1,6 +1,6 @@
 # potok specification
 
-**Draft 22 · 31 December 2026**
+**Draft 23 · 31 December 2026**
 
 potok is a Rust library for describing and running pipelines over asynchronous streams. This document
 says what it offers and how it behaves. Names and signatures are working ones until the first release.
@@ -77,6 +77,16 @@ let both = readings.graph(|r| {
     let outdoors = highest(r.map(|x| x.outdoors));
     indoors.combine_latest(outdoors)
 });
+```
+
+A function with steps that need a time, such as `window`, asks for `K: Time`:
+
+```rust
+fn total<K: Time>(rain: Handle<'_, K, u32>, length: K::Distance) -> Handle<'_, K, u32> {
+    rain.window(length).accumulate(0, |sum, mm| *sum += mm).map(|w| w.value)
+}
+
+let totals = rain.graph(|r| total(r, MINUTE).combine_latest(total(r, 5 * MINUTE)));
 ```
 
 A stream can also be written as an async function that reads any number of inputs. Inside, it can
@@ -356,18 +366,42 @@ behind the other. When a pause comes is not part of the contract. Where values h
 record before they meet. If a branch leaves the record out, for example with `filter`, its latest value is
 the one from an earlier record.
 
-Branches can meet if they went through the same `flatten` steps. Otherwise one has several records where the
-other has one, and nothing says which belong together. Building such a graph panics with an explanation
-that points to the place in the program.
+Branches can meet if they went through the same `flatten` steps since their last window. Otherwise one has
+several records where the other has one, and nothing says which belong together. Building such a graph panics
+with an explanation that points to the place in the program.
 
-**A graph has only steps that do not use the key**, because all branches share the key of one record. So `window`,
-`session`, `sort_by_time`, `join_as_of`, `join_within` and the steps under [Pace](#pace) are not available there,
-and neither is `group_by` with `idle` or `chunks`. A window comes before the graph, and the branches work on the
-finished window. Windows of different lengths are made from a `share` and joined with `join_as_of`.
+**A graph handles one time after the other.** A record goes through all branches at its own time. When a
+window or a session ends, the graph has a pass of its own for that end, before the record or signal that shows
+it. In this pass only what ended is new. The other branches have no new record, as with `filter`.
 
-`chunks` is available. When the input ends, the unfinished chunks of all branches go through the rest of the
-graph together. The results have the key of the last record that the graph received. A `CompleteTo` that comes
-while any chunk in the graph is filling waits for the next record that the graph receives.
+Windows that end at the same time come in the same pass, so `combine_latest` gives one result for them. If
+only one of them ends, it is combined with the newest finished window of the other. There is no result before
+each has finished one.
+
+The results are the same as in a chain of the same steps. They can come out earlier, because a graph knows the
+time of every record at once, even if a branch leaves the record out. So if the input fails, a graph may have
+given more finished windows before the error. It may also have given fewer, if a chunk in another branch held
+back a signal.
+
+Steps that give records another place in time or read another stream are not available: `sort_by_time`,
+`join_as_of`, `join_within` and the steps under [Pace](#pace). `group_by` has no `idle`, `chunks`, `window` or
+`session` there. Groups that need them come before the graph.
+
+**When the input ends**, the windows that are still open end in the order of their ends, in all branches
+together. A chunk that is still filling goes on as soon as nothing before it can add to it any more: at once,
+if there is no window before it, and otherwise after the last window that can. For example, `window(10)`,
+`chunks(2)` and `window(60)` get the records 5, 15 and 25. The windows that end at 10 and 20 fill a chunk. The
+one that ends at 30 goes on alone right after its end, so the window that ends at 60 has both chunks.
+
+**A `CompleteTo` that comes while any chunk in the graph is filling** waits for the next record that the graph
+receives. Until then, windows still end up to its time, in all branches together, but only as long as every
+chunk that is filling can still get something from a window before it. Otherwise, that chunk would come too
+late if the input ended now.
+
+**The last chunk can have a later key than in a chain.** A chunk that was still filling when the input ended
+has the key of the last record that the graph received, or of the last window that ended if that is later. In
+a chain, it has the key of the last record in it. The two differ if a step before the chunk, such as `filter`,
+left out what came after that record. The chunk can then also belong to a later window.
 
 ## 5. Time
 
@@ -574,6 +608,7 @@ An operator is finished when it passes the checks that apply to it.
 | Example from the documentation | It compiles, runs and gives the result that is shown. |
 | Live and replay | The same records with different delays give the same result for every operator that works by time. |
 | Branches in a graph | No mixed values. |
+| The same steps in a chain and in a graph | They give the same records with the same keys, also beside other branches. Only the last chunk can have a later key if a step before it left records out ([section 4](#inside-a-graph)). |
 | A record that goes back in time | The error names the input and both keys. |
 | Records that are left out before a window | They still show how far the input came. The same windows are complete as if the records had stayed. |
 | A failing step | Earlier results arrive, and the error names the step. With `on_error`, the stream goes on with the next record. |
@@ -591,6 +626,7 @@ An operator is finished when it passes the checks that apply to it.
 |---|---|---|
 | Which stream interface? | `futures::Stream`. | It is what async Rust libraries already use. |
 | How are branches written? | Chaining for lines, `graph` for branches, `share` for independent readers. | One set of operators, and it is clear which parts run together. |
+| Which time does a graph use? | That of the current record, or of the window that ends. `Handle` names its type. | Windows of several lengths can work on one stream and meet again. |
 | What does reading give? | `Result<T, Error>`. | A plain value would make an error look like the end of the stream. |
 | How is it chosen which inputs lead to a result? | With `combine_latest` and `with_latest_from`. There is no separate setting. | Two known operators cover every choice. |
 | Which async runtime? | None in the core. A small trait, with an adapter for Tokio. | potok fits into existing programs, and tests can control time. |

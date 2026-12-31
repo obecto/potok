@@ -313,6 +313,21 @@ fn functions_and_lists() -> Vec<Variant> {
             let windows = records.window(16).every(4);
             sum(windows.accumulate(0, |sum, x| *sum ^= x).map(|w| w.value))
         }),
+        variant("the same `window` in a `graph`", |count| {
+            let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
+            sum(records.graph(|r| {
+                let windows = r.window(16).accumulate(0, |sum, x| *sum ^= x);
+                windows.map(|w| w.value)
+            }))
+        }),
+        variant("`window` of 16 and of 80 records in a `graph`", |count| {
+            let records = stream::iter((0..count).map(black_box)).keyed(|x| *x);
+            sum(records.graph(|r| {
+                let short = r.window(16).accumulate(0, |sum, x| *sum ^= x);
+                let long = r.window(80).accumulate(0, |sum, x| *sum ^= x);
+                short.with_latest_from(long).map(|(a, b)| a.value ^ b.value)
+            }))
+        }),
         variant("`chunks` of 16 records", |count| {
             let records = stream::iter((0..count).map(black_box)).pipeline();
             sum(records.chunks(16).map(xor))
